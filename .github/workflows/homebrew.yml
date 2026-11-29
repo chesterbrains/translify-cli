@@ -1,0 +1,70 @@
+name: Homebrew
+# Points the formula in chesterbrains/homebrew-tap at one released version. Runs after every stable release, and
+# by hand for any released version: an older one is a rollback, the same one a retry.
+# It never touches the tap's main: it pushes bump/translify-<version>, and the tap's own CI installs and tests
+# that branch on macOS and Linux before fast-forwarding main. A formula that fails there is never served.
+on:
+  workflow_call:
+    inputs:
+      version: { required: true, type: string }
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: { required: true }
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Released version to point the formula at (e.g. 0.15.1). An older one is a rollback.
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: homebrew-bump
+  cancel-in-progress: false
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    env:
+      # Inputs reach the shell through the environment only, never spliced into a script.
+      INPUT_VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Resolve the release
+        id: release
+        run: |
+          version="${INPUT_VERSION#v}"
+          printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+            || { echo "Version must be X.Y.Z, got: $INPUT_VERSION" >&2; exit 1; }
+          state=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"') \
+            || { echo "No release v$version." >&2; exit 1; }
+          [ "$state" = "false false" ] || { echo "v$version is a draft or a prerelease; brew does not serve it." >&2; exit 1; }
+          gh release download "v$version" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS -D "$RUNNER_TEMP"
+          # The hashes come from the release itself, so the release path and the manual path are one.
+          node scripts/render-formula.mjs "$version" "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/translify.rb"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: chesterbrains/homebrew-tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Push the bump branch
+        working-directory: tap
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          mkdir -p Formula
+          cp "$RUNNER_TEMP/translify.rb" Formula/translify.rb
+          git add Formula/translify.rb
+          if git diff --cached --quiet; then
+            echo "The tap already serves $VERSION; nothing to do."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Always cut from the tap's main, so the branch is a fast-forward the tap can promote; a branch left by
+          # an earlier failed run is replaced.
+          git switch -C "bump/translify-$VERSION"
+          git commit -m "translify $VERSION"
+          git push --force origin "bump/translify-$VERSION"
