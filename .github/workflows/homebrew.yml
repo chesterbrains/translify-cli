@@ -17,9 +17,11 @@ on:
         type: string
 permissions:
   contents: read
+# One bump at a time, in arrival order; without the queue the middle one of three waiting runs is cancelled.
 concurrency:
   group: homebrew-bump
   cancel-in-progress: false
+  queue: max
 jobs:
   bump:
     runs-on: ubuntu-latest
