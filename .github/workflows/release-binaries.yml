@@ -57,3 +57,13 @@ jobs:
             out/translify-*
             out/SHA256SUMS
             out/install.sh
+  homebrew:
+    needs: release
+    # A prerelease never reaches brew users. A failure here leaves the release as it is: run the Homebrew
+    # workflow by hand with the version to retry.
+    if: ${{ !contains(github.ref_name, '-') }}
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets:
+      HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
