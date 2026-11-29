@@ -18,7 +18,6 @@ const SUMS = `${Object.entries(HASH)
 const EXPECTED = `class Translify < Formula
   desc "Push, pull and publish Translify translations from your repository"
   homepage "https://github.com/chesterbrains/translify-cli"
-  version "0.15.1"
   license "MIT"
 
   on_macos do
@@ -80,6 +79,12 @@ describe('renderFormula', () => {
     const sums = SUMS.replaceAll('  translify-', ' *translify-');
 
     expect(renderFormula('0.15.1', sums)).toBe(EXPECTED);
+  });
+
+  // `brew audit --strict` refuses an explicit version equal to the one it reads from the URL, and the tap's
+  // check would then never promote a formula.
+  it('leaves the version to the release URL', () => {
+    expect(renderFormula('0.15.1', SUMS)).not.toMatch(/^\s*version /m);
   });
 
   it('does not mention the windows asset', () => {

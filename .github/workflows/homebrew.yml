@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Inputs reach the shell through the environment only, never spliced into a script.
-      INPUT_VERSION: ${{ inputs.version }}
+      BUMP_VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -34,9 +34,9 @@ jobs:
       - name: Resolve the release
         id: release
         run: |
-          version="${INPUT_VERSION#v}"
-          printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
-            || { echo "Version must be X.Y.Z, got: $INPUT_VERSION" >&2; exit 1; }
+          version="${BUMP_VERSION#v}"
+          # A whole-string test: grep would pass a value whose first line alone looks like a version.
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Version must be X.Y.Z, got: $BUMP_VERSION" >&2; exit 1; }
           state=$(gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease -q '"\(.isDraft) \(.isPrerelease)"') \
             || { echo "No release v$version." >&2; exit 1; }
           [ "$state" = "false false" ] || { echo "v$version is a draft or a prerelease; brew does not serve it." >&2; exit 1; }
@@ -58,6 +58,14 @@ jobs:
           cp "$RUNNER_TEMP/translify.rb" Formula/translify.rb
           git add Formula/translify.rb
           if git diff --cached --quiet; then
+            # main already holds this version, but a bump still being checked would replace it once green.
+            pending=$(git ls-remote --heads origin 'bump/*' | cut -f2)
+            if [ -n "$pending" ]; then
+              echo "The tap serves $VERSION now, but another bump is still being checked and would replace it:" >&2
+              echo "$pending" >&2
+              echo "Wait for the tap's CI to finish (or delete that branch), then run this again." >&2
+              exit 1
+            fi
             echo "The tap already serves $VERSION; nothing to do."
             exit 0
           fi

@@ -28,10 +28,10 @@ export function renderFormula(version, sums) {
   const binary = (asset) => `      url "${RELEASES}/v${version}/translify-${asset}"
       sha256 "${hashOf(sums, asset)}"`;
 
+  // No `version` line: Homebrew reads it from the release URL, and its strict audit refuses a redundant one.
   return `class Translify < Formula
   desc "Push, pull and publish Translify translations from your repository"
   homepage "https://github.com/chesterbrains/translify-cli"
-  version "${version}"
   license "MIT"
 
   on_macos do
