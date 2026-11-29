@@ -207,4 +207,12 @@ describe('README', () => {
       expect(symfony, needle).toContain(needle);
     }
   });
+
+  it('documents the Homebrew install, upgrade and rollback commands', () => {
+    const install: string = section('Install');
+
+    expect(install).toContain('brew install chesterbrains/tap/translify');
+    expect(install).toContain('brew upgrade translify');
+    expect(install).toContain('brew reinstall translify');
+  });
 });

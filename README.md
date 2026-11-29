@@ -13,6 +13,17 @@ Complete example apps — React + i18next at runtime, Flutter (ARB) and Angular 
 
 ## Install
 
+### Homebrew (macOS and Linux)
+
+```bash
+brew install chesterbrains/tap/translify
+
+# later, to move to the newest release
+brew upgrade translify
+```
+
+The formula installs the same standalone binary as the script below and is updated by every release. If you installed with the script before, remove `~/.local/bin/translify` so it does not win on your `PATH`. If a release is ever withdrawn, `brew upgrade` leaves a machine that already has it alone: run `brew update && brew reinstall translify` to move back to the version the tap serves.
+
 ### Standalone binary (no Node needed)
 
 macOS and Linux (x64 or arm64):
