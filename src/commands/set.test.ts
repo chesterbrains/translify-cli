@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError, EXIT } from '../errors.js';
-import { lockPathFor } from '../file-lock.js';
+import { lockPathFor, withFileLock } from '../file-lock.js';
 import { runSet, targetFile, type SetDeps, type SetOptions, type SetResponse } from './set.js';
 
 type Rule = { pattern: string; format: string; jsonStyle?: 'nested' | 'flat'; namespace?: string };
@@ -178,14 +178,75 @@ describe('runSet', () => {
     await write('locales/en/common.json', text);
     const put = vi.fn();
     const out: string[] = [];
-    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined };
+    // The real lock, counted: only a file that looks broken is read again under it.
+    const locked: string[] = [];
+    const withLock = ((path: string, fn: never, options?: never) => (locked.push(path), withFileLock(path, fn, options))) as typeof withFileLock;
+    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLock };
     const error = await runSet('promo.title', 'en', 'Hi', { json: true }, deps).catch((e: unknown) => e);
+    expect(locked).toHaveLength(reason === 'invalid' ? 1 : 0);
     expect(error).toBeInstanceOf(CliError);
     expect((error as CliError).exitCode).toBe(EXIT.failed);
     expect((error as CliError).message).toBe(`${line} If "promo.title" belongs to another namespace, name it with --namespace.`);
     expect(out).toEqual([JSON.stringify({ response: null, file: { path: 'locales/en/common.json', action: 'skipped', reason } })]);
     expect(put).not.toHaveBeenCalled();
     expect(await read('locales/en/common.json')).toBe(text);
+  });
+
+  type LockFn = (held: () => Promise<boolean>) => Promise<unknown>;
+
+  it('a file torn by a writer is read again under the lock: the request goes ahead and the entry is written', async () => {
+    // What a file written in place looks like halfway through (TRLIFY-299).
+    await write('locales/en/common.json', '{ "a": ');
+    const put = vi.fn().mockResolvedValue(res());
+    const out: string[] = [];
+    let calls = 0;
+    const withLock = (async (path: string, fn: LockFn) => {
+      // The writer finishes while this process waits for the lock.
+      if (++calls === 1) await writeFile(path, '{\n  "a": "1"\n}\n');
+
+      return fn(async () => true);
+    }) as never;
+    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLock };
+    expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+    expect(put).toHaveBeenCalledOnce();
+    // The pre-flight's re-read, then the patch after the write.
+    expect(calls).toBe(2);
+    expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ a: '1', promo: { title: 'Hi' } });
+    expect(out.at(-1)).toBe('Updated locales/en/common.json.');
+  });
+
+  it('a valid file takes no lock before the request', async () => {
+    await write('locales/en/common.json', '{}\n');
+    let calls = 0;
+    const withLock = (async (_path: string, fn: LockFn) => (calls++, fn(async () => true))) as never;
+    const put = vi.fn().mockResolvedValue(res());
+    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLock };
+    expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+    // The patch after the write only.
+    expect(calls).toBe(1);
+  });
+
+  it('a broken-looking file whose lock is held past the wait: busy refusal, nothing sent, --json reason busy', async () => {
+    await write('locales/en/common.json', '{ "a": ');
+    const lock = await lockPathFor(join(dir, 'locales/en/common.json'));
+    await writeFile(lock, 'other\n');
+    try {
+      const put = vi.fn();
+      const out: string[] = [];
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, lock: { waitMs: 50, staleMs: 60_000 } };
+      const error = await runSet('promo.title', 'en', 'Hi', { json: true }, deps).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(CliError);
+      expect((error as CliError).exitCode).toBe(EXIT.failed);
+      // No --namespace hint: a busy file says nothing about which namespace the key is in.
+      expect((error as CliError).message).toBe(
+        'locales/en/common.json is being written by another translify process. Nothing was sent to Translify and nothing was written. Try again, or pass --no-write to update Translify only.',
+      );
+      expect(out).toEqual([JSON.stringify({ response: null, file: { path: 'locales/en/common.json', action: 'skipped', reason: 'busy' } })]);
+      expect(put).not.toHaveBeenCalled();
+      expect(await read('locales/en/common.json')).toBe('{ "a": ');
+    } finally {
+      await rm(lock, { force: true });
+    }
   });
 
   it('the check covers both directions and a known namespace; a flat rule holds both keys', async () => {
@@ -328,15 +389,6 @@ describe('runSet', () => {
     expect(await runSet('promo.title', 'en', 'Hi', { json: true }, deps)).toBe(EXIT.ok);
     expect(JSON.parse(out[0]!).file).toEqual({ path: 'locales/en/common.json', action: 'skipped', reason: 'busy' });
     expect(await read('locales/en/common.json')).toBe('{}\n');
-  });
-
-  it('a file that is mid-write by another set (broken for a moment) is looked at again, not refused', async () => {
-    await write('locales/en/common.json', '{ "a": ');
-    setTimeout(() => void write('locales/en/common.json', '{}\n'), 15);
-    const { code, out, put } = await run('promo.title', 'en', 'Hi', {}, res());
-    expect(code).toBe(EXIT.ok);
-    expect(put).toHaveBeenCalledTimes(1);
-    expect(out.at(-1)).toBe('Updated locales/en/common.json.');
   });
 
   it('a locale typed in another case than the files on disk patches the existing file', async () => {

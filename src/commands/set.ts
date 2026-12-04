@@ -138,25 +138,29 @@ const refusedLine = (patch: { reason: 'invalid' | 'blocked' | 'ambiguous'; at?: 
   }
 };
 
-/** How often, and how far apart, the check looks again before it believes a file is broken or unreadable. */
-const RECHECKS = 3;
-const RECHECK_MS = 40;
-
 /**
- * The patch the file would get, read without the lock. Another `set` may be writing the file at this very moment
- * (in place, where a rename is not possible, or with the file briefly unreadable on Windows), so a file that looks
- * broken or cannot be read is looked at again before that is believed. A read that keeps failing throws.
+ * The patch the file would get, read without the lock. Another `translify` process may be writing the file at this
+ * very moment: a file with a second hard link is written in place, so a reader can catch it empty or half written
+ * for as long as that writer is paused, and on Windows a file being replaced is briefly unreadable. A file that looks
+ * broken or cannot be read is therefore read once more under its lock, which every `translify` writer holds while
+ * it writes, and that answer stands (TRLIFY-299). The lock is released before the request. `BUSY` when it could
+ * not be had in time; a read that fails under the lock throws.
  */
-async function judge(absolute: string, key: string, value: string, style: 'nested' | 'flat'): Promise<PatchResult> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const patch: PatchResult = patchJson(await readIfPresent(absolute), key, value, style);
-      if (attempt === RECHECKS || patch.action !== 'skipped' || patch.reason !== 'invalid') return patch;
-    } catch (error) {
-      if (attempt === RECHECKS) throw error;
-    }
-    await new Promise((done) => setTimeout(done, RECHECK_MS));
+async function judge(
+  absolute: string,
+  key: string,
+  value: string,
+  style: 'nested' | 'flat',
+  deps: Pick<SetDeps, 'withLock' | 'lock'>,
+): Promise<PatchResult | typeof BUSY> {
+  try {
+    const patch: PatchResult = patchJson(await readIfPresent(absolute), key, value, style);
+    if (patch.action !== 'skipped' || patch.reason !== 'invalid') return patch;
+  } catch {
+    // Read again under the lock below; a lasting failure throws there.
   }
+
+  return (deps.withLock ?? withFileLock)(absolute, async () => patchJson(await readIfPresent(absolute), key, value, style), deps.lock);
 }
 
 /**
@@ -183,7 +187,7 @@ async function preflight(
     return undefined;
   }
   let path: string;
-  let patch: PatchResult;
+  let patch: PatchResult | typeof BUSY;
   {
     let target: { path: string; rule: FileRule } | undefined;
     if (namespace !== undefined) target = targetFile(located.matches, deps.config, located.context, locale, namespace);
@@ -197,7 +201,7 @@ async function preflight(
     path = target.path;
     const style: 'nested' | 'flat' = target.rule.jsonStyle ?? 'nested';
     try {
-      patch = await judge(absolute, key, value, style);
+      patch = await judge(absolute, key, value, style, deps);
     } catch (error) {
       // A folder at that path, no permission: the patch after the write would fail the same way.
       if (json) deps.out(JSON.stringify({ response: null, file: { path, action: 'skipped', reason: 'io' } }));
@@ -206,6 +210,13 @@ async function preflight(
         `Could not read ${path}: ${message(error)}. Nothing was sent to Translify and nothing was written. Fix the file, or pass --no-write to update Translify only.`,
       );
     }
+  }
+  if (patch === BUSY) {
+    if (json) deps.out(JSON.stringify({ response: null, file: { path, action: 'skipped', reason: 'busy' } }));
+    throw new CliError(
+      EXIT.failed,
+      `${path} is being written by another translify process. Nothing was sent to Translify and nothing was written. Try again, or pass --no-write to update Translify only.`,
+    );
   }
   if (patch.action === 'skipped') {
     const file: FileOutcome = { path, action: 'skipped', reason: patch.reason };
