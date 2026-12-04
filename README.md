@@ -933,7 +933,7 @@ when it adds a key that forms such a pair. Needs a Translify server that reports
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | The request or input was rejected, or `status` found drift, or a destructive flag was not confirmed |
+| 1 | The request or input was rejected, or `status` found drift, or a destructive flag was not confirmed, or `pull` left a file alone because another translify process was writing it |
 | 2 | Key problem: invalid, revoked, wrong kind of key, or a missing scope |
 | 3 | Plan quota exceeded |
 | 4 | Network failure, server error, push too large, CLI too old, transaction conflict, or rate limited after 3 retries |

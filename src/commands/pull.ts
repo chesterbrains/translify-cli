@@ -43,8 +43,8 @@ export interface PullDeps {
 /**
  * Write one file under its lock, the lock `set` holds while it reads, patches and writes the same file: a `set` beside
  * this pull then waits for the write instead of reading a file truncated in place (a second hard link, TRLIFY-312) or
- * writing back the text this pull just replaced. `BUSY` when the lock could not be had in time, or was taken over as
- * abandoned before the write. A lock that cannot be set up at all (temp folder full or read-only) does not stop the
+ * writing back the text this pull just replaced. `BUSY` when the lock could not be had in time, was taken over as
+ * abandoned before the write, or could not be checked. A lock that cannot be set up at all (temp folder full or read-only) does not stop the
  * pull: the file is written unlocked, as before. An error from the write itself is thrown.
  */
 async function lockedWrite(absolute: string, content: string, deps: Pick<PullDeps, 'withLock' | 'lock'>): Promise<void | typeof BUSY> {
@@ -54,7 +54,8 @@ async function lockedWrite(absolute: string, content: string, deps: Pick<PullDep
       absolute,
       async (held): Promise<void | typeof BUSY> => {
         entered = true;
-        if (!(await held())) return BUSY;
+        // A lock that cannot even be checked is not known to be ours: leave the file alone, like a lost one.
+        if (!(await held().catch(() => false))) return BUSY;
         await writeFileAtomic(absolute, content, { sync: true });
       },
       deps.lock,
@@ -382,7 +383,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     deps.out(JSON.stringify({ responses, summary: { check: opts.check === true, changed: drift, created, busy } }));
   } else {
     for (const line of lines) deps.out(line);
-    if (drift.length === 0) deps.out(opts.check ? 'Up to date.' : 'Nothing to update.');
+    if (drift.length === 0) deps.out(opts.check ? 'Up to date.' : busy.length > 0 ? 'Nothing updated.' : 'Nothing to update.');
     else {
       const rows: string[] = [
         // Paths are built from the server's locale and namespace names.

@@ -943,15 +943,48 @@ describe('runPull file lock', () => {
     expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
   });
 
-  it('a write that fails under the lock fails the pull', async () => {
+  it('a write that fails under the lock fails the pull, and is not tried again unlocked', async () => {
     const cwd = await tmp();
-    // A folder where the file goes: the write itself fails, inside the lock.
-    await mkdir(join(cwd, 'locales/it/cart.json'), { recursive: true });
-    let entered = 0;
+    const target = join(cwd, 'locales/it/cart.json');
+    // A folder where the file goes: the write fails inside the lock. The folder is gone right after, so an unlocked
+    // second try would succeed and the pull would resolve: only a rethrow keeps the failure.
+    await mkdir(target, { recursive: true });
     const withLock = ((path: string, fn: LockFn, options?: never) =>
-      withFileLock(path, async (held) => (entered++, fn(held)), options)) as typeof withFileLock;
+      withFileLock(
+        path,
+        async (held) => {
+          try {
+            return await fn(held);
+          } catch (error) {
+            await rm(target, { recursive: true, force: true });
+            throw error;
+          }
+        },
+        options,
+      )) as typeof withFileLock;
 
     await expect(runPull({}, { cwd, config, api: api() as never, out: quiet, withLock })).rejects.toThrow();
-    expect(entered).toBe(1);
+    await expect(stat(target)).rejects.toThrow();
+  });
+
+  it('a lock that cannot be checked before the write counts as busy', async () => {
+    const cwd = await tmp();
+    const withLock = (async (_path: string, fn: LockFn) =>
+      fn(async () => {
+        throw Object.assign(new Error('i/o error'), { code: 'EIO' });
+      })) as never;
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: api() as never, out: (l) => lines.push(l), withLock })).toBe(EXIT.failed);
+    await expect(stat(join(cwd, 'locales/it/cart.json'))).rejects.toThrow();
+    expect(lines).toContain(BUSY_LINE);
+  });
+
+  it('when every change was busy it says nothing was updated, not that nothing needed it', async () => {
+    const withLock = (async (_path: string, fn: LockFn) => fn(async () => false)) as never;
+    const lines: string[] = [];
+
+    await runPull({}, { cwd: await tmp(), config, api: api() as never, out: (l) => lines.push(l), withLock });
+    expect(lines.at(-1)).toBe('Nothing updated.');
   });
 });
