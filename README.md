@@ -686,11 +686,11 @@ Like `push`, a target-locale translation lands as **needs-review** when the proj
 
 Before sending anything, `set` checks that the local JSON file can take the entry. When it cannot, the command stops with exit code 1: nothing is sent to Translify and nothing is written, so the server and the file never end up out of step. It refuses when:
 
-- the file is not valid JSON (fix it, or run `translify pull`), or cannot be read at all (a folder at that path, no permission); a file that only looks that way for a moment, because another `set` is writing it, is read again first;
+- the file is not valid JSON (fix it, or run `translify pull`), or cannot be read at all (a folder at that path, no permission); a file that looks broken is read again while holding the file's lock, so a file another `translify` command is writing is waited for, not refused; if that command holds it longer than 10 seconds, `set` stops and says the file is being written;
 - a value sits on the key's path in a nested file (a key `a.b` when `a` is a string, or `a.b` is an object): a nested JSON file cannot hold both. Set `"jsonStyle": "flat"` on that files rule to keep both keys;
 - a name appears twice on the key's path (JSON keeps only the last), or the key is present both dotted and, further down the file, nested under a number-like name (`"1.x"`, then `"1": { "x": … }`; the server reads the number-like name first, so which copy counts differs): fix the file.
 
-With `--json` a refusal also prints `{ "response": null, "file": { "path", "action": "skipped", "reason" } }` on stdout (`reason` is `invalid`, `blocked`, `ambiguous` or `io`); the message still goes to stderr. When the namespace was not named and the file is simply the only one for that locale, the message adds a hint to pass `--namespace`, in case the key belongs to a namespace with no file here.
+With `--json` a refusal also prints `{ "response": null, "file": { "path", "action": "skipped", "reason" } }` on stdout (`reason` is `invalid`, `blocked`, `ambiguous`, `busy` or `io`); the message still goes to stderr. When the namespace was not named and the file is simply the only one for that locale, the message adds a hint to pass `--namespace`, in case the key belongs to a namespace with no file here.
 
 `--no-write` skips the check and updates Translify only. If the files cannot be looked up at all before the request, `set` says on stderr that the local file was not checked and carries on. The check needs to know the file: when neither `--namespace` nor the config names the namespace and several files exist for the locale, it is skipped and the same problem is reported after the write instead (see below).
 

@@ -94,7 +94,8 @@ const results = [
     await writeFile(join(cwd, 'locales', 'en', 'common.json'), '{}\n');
   }),
   await scenario('file and folder created by the first run', 'fr', async () => undefined),
-  // Written in place, not renamed: a reader can catch the file half written, which the pre-flight must ride out.
+  // Written in place, not renamed: a reader can catch the file half written. The pre-flight reads a file that looks
+  // broken again under the lock, so it waits for the writer instead of refusing (TRLIFY-299).
   await scenario('file with a second hard link', 'de', async (cwd) => {
     await mkdir(join(cwd, 'locales', 'de'), { recursive: true });
     await writeFile(join(cwd, 'locales', 'de', 'common.json'), '{}\n');
