@@ -138,13 +138,25 @@ const refusedLine = (patch: { reason: 'invalid' | 'blocked' | 'ambiguous'; at?: 
   }
 };
 
+/** A read and patch of the file: its result, or the error the read threw. */
+type Judged = { patch: PatchResult } | { error: unknown };
+
+const judgeOnce = async (absolute: string, key: string, value: string, style: 'nested' | 'flat'): Promise<Judged> => {
+  try {
+    return { patch: patchJson(await readIfPresent(absolute), key, value, style) };
+  } catch (error) {
+    return { error };
+  }
+};
+
 /**
- * The patch the file would get, read without the lock. Another `translify` process may be writing the file at this
- * very moment: a file with a second hard link is written in place, so a reader can catch it empty or half written
- * for as long as that writer is paused, and on Windows a file being replaced is briefly unreadable. A file that looks
- * broken or cannot be read is therefore read once more under its lock, which every `translify` writer holds while
- * it writes, and that answer stands (TRLIFY-299). The lock is released before the request. `BUSY` when it could
- * not be had in time; a read that fails under the lock throws.
+ * The patch the file would get, read without the lock. Another `set` may be writing the file at this very moment:
+ * a file with a second hard link is written in place, so a reader can catch it empty or half written for as long as
+ * that writer is paused, and on Windows a file being replaced is briefly unreadable. A file that looks broken or
+ * cannot be read is therefore read once more under its lock, which `set` holds while it writes, and that answer
+ * stands (TRLIFY-299). Other writers (`pull`, an editor) take no lock and are not waited for. The lock is released
+ * before the request. `BUSY` when it could not be had in time; a lock that cannot be set up at all (temp folder full
+ * or read-only) keeps the unlocked answer; a read that fails under the lock throws.
  */
 async function judge(
   absolute: string,
@@ -153,14 +165,19 @@ async function judge(
   style: 'nested' | 'flat',
   deps: Pick<SetDeps, 'withLock' | 'lock'>,
 ): Promise<PatchResult | typeof BUSY> {
-  try {
-    const patch: PatchResult = patchJson(await readIfPresent(absolute), key, value, style);
-    if (patch.action !== 'skipped' || patch.reason !== 'invalid') return patch;
-  } catch {
-    // Read again under the lock below; a lasting failure throws there.
-  }
+  const unlocked: Judged = await judgeOnce(absolute, key, value, style);
+  if ('patch' in unlocked && (unlocked.patch.action !== 'skipped' || unlocked.patch.reason !== 'invalid')) return unlocked.patch;
 
-  return (deps.withLock ?? withFileLock)(absolute, async () => patchJson(await readIfPresent(absolute), key, value, style), deps.lock);
+  let locked: Judged | typeof BUSY;
+  try {
+    locked = await (deps.withLock ?? withFileLock)(absolute, async () => judgeOnce(absolute, key, value, style), deps.lock);
+  } catch {
+    locked = unlocked;
+  }
+  if (locked === BUSY) return BUSY;
+  if ('error' in locked) throw locked.error;
+
+  return locked.patch;
 }
 
 /**

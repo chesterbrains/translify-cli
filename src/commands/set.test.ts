@@ -215,6 +215,39 @@ describe('runSet', () => {
     expect(out.at(-1)).toBe('Updated locales/en/common.json.');
   });
 
+  it('a file that cannot be read for a moment is read again under the lock: the request goes ahead', async () => {
+    // A folder at the path makes the unlocked read fail (EISDIR), like a file being replaced on Windows.
+    await mkdir(join(dir, 'locales/en/common.json'), { recursive: true });
+    const put = vi.fn().mockResolvedValue(res());
+    let calls = 0;
+    const withLock = (async (path: string, fn: LockFn) => {
+      if (++calls === 1) {
+        await rm(path, { recursive: true });
+        await writeFile(path, '{}\n');
+      }
+
+      return fn(async () => true);
+    }) as never;
+    const deps: SetDeps = { cwd: dir, config: config([rule({ namespace: 'common' })]), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLock };
+    expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+    expect(put).toHaveBeenCalledOnce();
+    expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ promo: { title: 'Hi' } });
+  });
+
+  it('a lock that cannot be set up keeps the unlocked answer: a broken file is refused as invalid, not as a read error', async () => {
+    await write('locales/en/common.json', '{ "a": ');
+    const put = vi.fn();
+    const withLock = (async () => {
+      throw Object.assign(new Error("ENOSPC: no space left on device, open '/tmp/translify-501/x.lock'"), { code: 'ENOSPC' });
+    }) as never;
+    const deps: SetDeps = { cwd: dir, config: config([rule({ namespace: 'common' })]), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLock };
+    const error = await runSet('promo.title', 'en', 'Hi', {}, deps).catch((e: unknown) => e);
+    expect((error as CliError).message).toBe(
+      'locales/en/common.json is not valid JSON. Nothing was sent to Translify and nothing was written. Fix the file or run `translify pull`, or pass --no-write to update Translify only.',
+    );
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it('a valid file takes no lock before the request', async () => {
     await write('locales/en/common.json', '{}\n');
     let calls = 0;

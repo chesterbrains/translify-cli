@@ -686,7 +686,7 @@ Like `push`, a target-locale translation lands as **needs-review** when the proj
 
 Before sending anything, `set` checks that the local JSON file can take the entry. When it cannot, the command stops with exit code 1: nothing is sent to Translify and nothing is written, so the server and the file never end up out of step. It refuses when:
 
-- the file is not valid JSON (fix it, or run `translify pull`), or cannot be read at all (a folder at that path, no permission); a file that looks broken is read again while holding the file's lock, so a file another `translify` command is writing is waited for, not refused; if that command holds it longer than 10 seconds, `set` stops and says the file is being written;
+- the file is not valid JSON (fix it, or run `translify pull`), or cannot be read at all (a folder at that path, no permission); a file that looks broken is read again while holding the file's lock, so a file another `set` is writing is waited for, not refused; if `set` cannot get the lock within about 10 seconds, it stops and says the file is being written;
 - a value sits on the key's path in a nested file (a key `a.b` when `a` is a string, or `a.b` is an object): a nested JSON file cannot hold both. Set `"jsonStyle": "flat"` on that files rule to keep both keys;
 - a name appears twice on the key's path (JSON keeps only the last), or the key is present both dotted and, further down the file, nested under a number-like name (`"1.x"`, then `"1": { "x": … }`; the server reads the number-like name first, so which copy counts differs): fix the file.
 
