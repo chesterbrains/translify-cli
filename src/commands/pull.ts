@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { safeText } from '../safe-text.js';
 import { type Config, type FileRule, isSymfonyDialect } from '../config.js';
 import type { ExitCode } from '../errors.js';
+import { BUSY, withFileLock, type LockOptions } from '../file-lock.js';
 import { insideFolder, writeFileAtomic } from '../file-write.js';
 import type { Api } from '../http.js';
 import { pathContext } from '../context.js';
@@ -33,6 +34,36 @@ export interface PullDeps {
   config: Config;
   api: Api;
   out: (line: string) => void;
+  /** Test seam for the per-file lock. */
+  withLock?: typeof withFileLock;
+  /** Test seam for the lock's wait and stale times. */
+  lock?: LockOptions;
+}
+
+/**
+ * Write one file under its lock, the lock `set` holds while it reads, patches and writes the same file: a `set` beside
+ * this pull then waits for the write instead of reading a file truncated in place (a second hard link, TRLIFY-312) or
+ * writing back the text this pull just replaced. `BUSY` when the lock could not be had in time, was taken over as
+ * abandoned before the write, or could not be checked. A lock that cannot be set up at all (temp folder full or read-only) does not stop the
+ * pull: the file is written unlocked, as before. An error from the write itself is thrown.
+ */
+async function lockedWrite(absolute: string, content: string, deps: Pick<PullDeps, 'withLock' | 'lock'>): Promise<void | typeof BUSY> {
+  let entered = false;
+  try {
+    return await (deps.withLock ?? withFileLock)(
+      absolute,
+      async (held): Promise<void | typeof BUSY> => {
+        entered = true;
+        // A lock that cannot even be checked is not known to be ours: leave the file alone, like a lost one.
+        if (!(await held().catch(() => false))) return BUSY;
+        await writeFileAtomic(absolute, content, { sync: true });
+      },
+      deps.lock,
+    );
+  } catch (error) {
+    if (entered) throw error;
+    await writeFileAtomic(absolute, content, { sync: true });
+  }
 }
 
 const readOrUndefined = async (path: string): Promise<string | undefined> =>
@@ -180,8 +211,8 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     throw new CliError(EXIT.failed, ONLY_APPROVED_NEEDS_WORKING);
   }
 
-  const changed: string[] = [];
-  const created: string[] = [];
+  let changed: string[] = [];
+  let created: string[] = [];
   const responses: PullResponse[] = [];
   const lines: string[] = [];
   let flatHinted = false;
@@ -330,20 +361,29 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     }
   }
 
+  const busy: string[] = [];
   if (!opts.check) {
     for (const item of plan) {
       await mkdir(dirname(item.absolute), { recursive: true });
-      // Flushed too: about 4 ms a file, and only files that changed are written.
-      await writeFileAtomic(item.absolute, item.content, { sync: true });
+      // Flushed too: about 4 ms a file, and only files that changed are written (and locked).
+      if ((await lockedWrite(item.absolute, item.content, deps)) === BUSY) busy.push(item.path);
+    }
+  }
+  if (busy.length > 0) {
+    const skipped: Set<string> = new Set(busy);
+    changed = changed.filter((path) => !skipped.has(path));
+    created = created.filter((path) => !skipped.has(path));
+    for (const path of busy) {
+      lines.push(`warning: ${safeText(path)} is being written by another translify process; not updated. Run \`translify pull\` again.`);
     }
   }
 
   const drift: string[] = [...changed, ...created];
   if (opts.json) {
-    deps.out(JSON.stringify({ responses, summary: { check: opts.check === true, changed: drift, created } }));
+    deps.out(JSON.stringify({ responses, summary: { check: opts.check === true, changed: drift, created, busy } }));
   } else {
     for (const line of lines) deps.out(line);
-    if (drift.length === 0) deps.out(opts.check ? 'Up to date.' : 'Nothing to update.');
+    if (drift.length === 0) deps.out(opts.check ? 'Up to date.' : busy.length > 0 ? 'Nothing updated.' : 'Nothing to update.');
     else {
       const rows: string[] = [
         // Paths are built from the server's locale and namespace names.
@@ -354,5 +394,5 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     }
   }
 
-  return opts.check && drift.length > 0 ? EXIT.failed : EXIT.ok;
+  return busy.length > 0 || (opts.check && drift.length > 0) ? EXIT.failed : EXIT.ok;
 }
