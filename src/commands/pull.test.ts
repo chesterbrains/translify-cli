@@ -1,10 +1,11 @@
-import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError, EXIT } from '../errors.js';
+import { lockPathFor, withFileLock } from '../file-lock.js';
 import { runPull } from './pull.js';
 
 const config: Config = {
@@ -848,5 +849,109 @@ describe('runPull, two wildcard Symfony rules', () => {
     for (const call of client.get.mock.calls) expect(call[1].namespaces).toBeUndefined();
     expect(await listing(cwd)).toEqual(['messages.en.yaml', 'messages.it.yaml']);
     expect((await readdir(join(cwd, 'app/translations'))).sort()).toEqual(['validators.en.yaml', 'validators.it.yaml']);
+  });
+});
+
+describe('runPull file lock', () => {
+  type LockFn = (held: () => Promise<boolean>) => Promise<unknown>;
+  const BUSY_LINE = 'warning: locales/it/cart.json is being written by another translify process; not updated. Run `translify pull` again.';
+
+  /** Hold the lock of `path` as another process would, for the length of `fn`. */
+  const holding = async (path: string, fn: () => Promise<void>): Promise<void> => {
+    const lock: string = await lockPathFor(path);
+    await writeFile(lock, 'other\n');
+    try {
+      await fn();
+    } finally {
+      await rm(lock, { force: true });
+    }
+  };
+
+  it('takes the lock of each written file, and only files that change are locked', async () => {
+    const cwd = await tmp();
+    await mkdir(join(cwd, 'locales/it'), { recursive: true });
+    await writeFile(join(cwd, 'locales/it/cart.json'), '{\n  "a": "A"\n}\n');
+    const locked: string[] = [];
+    const withLock = ((path: string, fn: never, options?: never) => (locked.push(path), withFileLock(path, fn, options))) as typeof withFileLock;
+
+    expect(await runPull({}, { cwd, config, api: api() as never, out: quiet, withLock })).toBe(EXIT.ok);
+    expect(locked).toEqual([join(cwd, 'lib/l10n/app_en_US.arb')]);
+  });
+
+  it('status takes no lock', async () => {
+    const withLock = vi.fn();
+
+    expect(await runPull({ check: true }, { cwd: await tmp(), config, api: api() as never, out: quiet, withLock: withLock as never })).toBe(EXIT.failed);
+    expect(withLock).not.toHaveBeenCalled();
+  });
+
+  it('a file whose lock is held past the wait is skipped and named; the others are written; exit 1', async () => {
+    const cwd = await tmp();
+    const busyPath = join(cwd, 'locales/it/cart.json');
+    await holding(busyPath, async () => {
+      const lines: string[] = [];
+      const code = await runPull({}, { cwd, config, api: api() as never, out: (l) => lines.push(l), lock: { waitMs: 50, staleMs: 60_000 } });
+
+      expect(code).toBe(EXIT.failed);
+      await expect(stat(busyPath)).rejects.toThrow();
+      expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
+      const text = lines.join('\n');
+      expect(text).toContain(BUSY_LINE);
+      expect(text).toContain('Updated:\n  lib/l10n/app_en_US.arb (new)');
+      expect(text).not.toMatch(/^\s+locales\/it\/cart\.json/m);
+    });
+  });
+
+  it('--json lists busy files apart from changed and created, and busy is [] when none', async () => {
+    const cwd = await tmp();
+    await holding(join(cwd, 'locales/it/cart.json'), async () => {
+      const lines: string[] = [];
+      expect(await runPull({ json: true }, { cwd, config, api: api() as never, out: (l) => lines.push(l), lock: { waitMs: 50, staleMs: 60_000 } })).toBe(EXIT.failed);
+      const summary = JSON.parse(lines.at(-1)!).summary;
+
+      expect(summary.busy).toEqual(['locales/it/cart.json']);
+      expect(summary.created).toEqual(['lib/l10n/app_en_US.arb']);
+      // `changed` is every file that drifted, new ones included, as before.
+      expect(summary.changed).toEqual(['lib/l10n/app_en_US.arb']);
+    });
+
+    const lines: string[] = [];
+    expect(await runPull({ json: true }, { cwd: await tmp(), config, api: api() as never, out: (l) => lines.push(l) })).toBe(EXIT.ok);
+    expect(JSON.parse(lines.at(-1)!).summary.busy).toEqual([]);
+  });
+
+  it('a lock lost before the write counts as busy', async () => {
+    const cwd = await tmp();
+    const withLock = (async (_path: string, fn: LockFn) => fn(async () => false)) as never;
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: api() as never, out: (l) => lines.push(l), withLock })).toBe(EXIT.failed);
+    await expect(stat(join(cwd, 'locales/it/cart.json'))).rejects.toThrow();
+    await expect(stat(join(cwd, 'lib/l10n/app_en_US.arb'))).rejects.toThrow();
+    expect(lines).toContain(BUSY_LINE);
+    expect(lines.join('\n')).toContain('warning: lib/l10n/app_en_US.arb is being written by another translify process');
+  });
+
+  it('a lock that cannot be set up keeps the unlocked write', async () => {
+    const cwd = await tmp();
+    const withLock = (async () => {
+      throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+    }) as never;
+
+    expect(await runPull({}, { cwd, config, api: api() as never, out: quiet, withLock })).toBe(EXIT.ok);
+    expect(await readFile(join(cwd, 'locales/it/cart.json'), 'utf8')).toBe('{\n  "a": "A"\n}\n');
+    expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
+  });
+
+  it('a write that fails under the lock fails the pull', async () => {
+    const cwd = await tmp();
+    // A folder where the file goes: the write itself fails, inside the lock.
+    await mkdir(join(cwd, 'locales/it/cart.json'), { recursive: true });
+    let entered = 0;
+    const withLock = ((path: string, fn: LockFn, options?: never) =>
+      withFileLock(path, async (held) => (entered++, fn(held)), options)) as typeof withFileLock;
+
+    await expect(runPull({}, { cwd, config, api: api() as never, out: quiet, withLock })).rejects.toThrow();
+    expect(entered).toBe(1);
   });
 });

@@ -153,8 +153,8 @@ const judgeOnce = async (absolute: string, key: string, value: string, style: 'n
  * The patch the file would get, read without the lock. Another `set` may be writing the file at this very moment:
  * a file with a second hard link is written in place, so a reader can catch it empty or half written for as long as
  * that writer is paused, and on Windows a file being replaced is briefly unreadable. A file that looks broken or
- * cannot be read is therefore read once more under its lock, which `set` holds while it writes, and that answer
- * stands (TRLIFY-299). Other writers (`pull`, an editor) take no lock and are not waited for. The lock is released
+ * cannot be read is therefore read once more under its lock, which `set` and `pull` hold while they write, and that
+ * answer stands (TRLIFY-299, TRLIFY-312). Other writers (an editor) take no lock and are not waited for. The lock is released
  * before the request. `BUSY` when it could not be had in time; a lock that cannot be set up at all (temp folder full
  * or read-only) keeps the unlocked answer; a read that fails under the lock throws.
  */
