@@ -2,9 +2,9 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { BUSY, cacheLockFolder, legacyLockPathFor, lockFolder, lockPathFor, removeIfStale, withFileLock } from './file-lock.js';
+import { BUSY, cacheLockFolder, legacyLockPathFor, lockFolder, lockPathFor, removeIfStale, withFileLock, withFileLocks } from './file-lock.js';
 
 let dir: string;
 beforeEach(async () => {
@@ -209,6 +209,143 @@ describe('withFileLock', () => {
     await writeFile(file, '{}');
     expect(await lockPathFor(file)).toBe(before);
     expect(await lockPathFor(join(dir, 'real', 'fr', 'common.json'))).toBe(before);
+  });
+});
+
+describe('the heartbeat', () => {
+  const wait = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+  it('the lock stays fresh while fn runs longer than staleMs', async () => {
+    const file = join(dir, 'en.json');
+    const timings = { waitMs: 200, staleMs: 100, heartbeatMs: 20 };
+    let entered: (() => void) | undefined;
+    const inside = new Promise<void>((done) => (entered = done));
+    const holder = withFileLock(
+      file,
+      async (held) => {
+        entered?.();
+        await wait(300);
+
+        return held();
+      },
+      timings,
+    );
+    await inside;
+    expect(await withFileLock(file, async () => 'taken over', timings)).toBe(BUSY);
+    expect(await holder).toBe(true);
+  });
+
+  it('the heartbeat stops after release', async () => {
+    const file = join(dir, 'en.json');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const during = await withFileLock(file, async () => vi.getTimerCount(), { waitMs: 1000, staleMs: 500, heartbeatMs: 20 });
+      expect(during).toBe(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    await expect(readFile(await lockPathFor(file))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('the heartbeat leaves a lock it no longer owns alone', async () => {
+    const file = join(dir, 'en.json');
+    const lock = await lockPathFor(file);
+    const old = new Date(Date.now() - 60_000);
+    try {
+      const mtimes = await withFileLock(
+        file,
+        async () => {
+          await writeFile(lock, 'someone else');
+          await utimes(lock, old, old);
+          const before = (await stat(lock)).mtimeMs;
+          await wait(80);
+
+          return [before, (await stat(lock)).mtimeMs];
+        },
+        { waitMs: 1000, staleMs: 500, heartbeatMs: 20 },
+      );
+      expect((mtimes as number[])[1]).toBe((mtimes as number[])[0]);
+      expect(await readFile(lock, 'utf8')).toBe('someone else');
+    } finally {
+      await rm(lock, { force: true });
+    }
+  });
+});
+
+describe('withFileLocks', () => {
+  const files = (): string[] => ['a.json', 'b.json', 'c.json'].map((name) => join(dir, name));
+  const exists = (path: string): Promise<boolean> =>
+    stat(path).then(
+      () => true,
+      () => false,
+    );
+  afterEach(async () => {
+    for (const file of files()) {
+      const lock = await lockPathFor(file);
+      const legacy = await legacyLockPathFor(file);
+      for (const path of [lock, `${lock}.takeover`, legacy, `${legacy}.takeover`]) await rm(path, { force: true });
+    }
+  });
+
+  /** The three files sorted by the path of their lock, the order the locks must be taken in. */
+  const byLock = async (): Promise<{ file: string; lock: string }[]> =>
+    (await Promise.all(files().map(async (file) => ({ file, lock: await lockPathFor(file) })))).sort((x, y) => (x.lock < y.lock ? -1 : 1));
+
+  it('withFileLocks takes every lock in lock-path order and releases them', async () => {
+    const sorted = await byLock();
+    // The middle lock is busy for a while: by then the first must be taken and the last not yet.
+    await writeFile(sorted[1].lock, 'busy for now');
+    const paths = [...sorted.map((entry) => entry.file)].reverse();
+    // A second spelling of one file is the same lock, taken once.
+    paths.push(join(dir, 'sub', '..', 'a.json'));
+    const run = withFileLocks(
+      paths,
+      async (held) => [await held(), ...(await Promise.all(sorted.map((entry) => readFile(entry.lock, 'utf8'))))],
+      { waitMs: 2000, staleMs: 60_000, heartbeatMs: 20 },
+    );
+    await new Promise((done) => setTimeout(done, 100));
+    expect(await exists(sorted[0].lock)).toBe(true);
+    expect(await exists(sorted[2].lock)).toBe(false);
+    await rm(sorted[1].lock);
+
+    const during = (await run) as unknown[];
+    expect(during[0]).toBe(true);
+    expect(during.slice(1)).toEqual(sorted.map(() => expect.stringMatching(/^[0-9a-f]{32}$/)));
+    for (const entry of sorted) expect(await exists(entry.lock)).toBe(false);
+  });
+
+  it('withFileLocks returns BUSY when one lock is held elsewhere, and releases the ones it took', async () => {
+    const sorted = await byLock();
+    await writeFile(sorted[2].lock, 'held elsewhere');
+    let ran = false;
+    const result = await withFileLocks(
+      files(),
+      async () => {
+        ran = true;
+      },
+      { waitMs: 60, staleMs: 60_000 },
+    );
+    expect(result).toBe(BUSY);
+    expect(ran).toBe(false);
+    expect(await exists(sorted[0].lock)).toBe(false);
+    expect(await exists(sorted[1].lock)).toBe(false);
+    expect(await readFile(sorted[2].lock, 'utf8')).toBe('held elsewhere');
+  });
+
+  it('withFileLocks held() is false once any lock was taken over', async () => {
+    const sorted = await byLock();
+    const result = await withFileLocks(files(), async (held) => {
+      const before = await held();
+      await writeFile(sorted[1].lock, 'a waiter took it over');
+
+      return [before, await held()];
+    });
+    expect(result).toEqual([true, false]);
+    // Not this run's token: left alone by the release, while the others are gone.
+    expect(await readFile(sorted[1].lock, 'utf8')).toBe('a waiter took it over');
+    expect(await exists(sorted[0].lock)).toBe(false);
+    expect(await exists(sorted[2].lock)).toBe(false);
   });
 });
 
