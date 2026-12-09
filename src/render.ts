@@ -57,6 +57,7 @@ export function renderPush(res: PushResponse, view: { prune?: boolean } = {}): s
       `  ${pc.bold(safeText(locale).padEnd(8))} ${pc.green(`${safeCount(c.created)} created`)}, ${pc.cyan(`${safeCount(c.updated)} updated`)}, ` +
       pc.dim(`${safeCount(c.unchanged)} unchanged`);
     if (c.skippedFilled > 0) line += pc.dim(`, ${safeCount(c.skippedFilled)} kept (already translated; --overwrite-targets replaces them)`);
+    if (c.keptNewer !== undefined && c.keptNewer > 0) line += pc.dim(`, ${safeCount(c.keptNewer)} kept (changed in Translify while this push ran)`);
     const label: string | undefined = c.status === undefined ? undefined : STATUS_LABEL[c.status];
     if (label !== undefined && c.created + c.updated > 0) line += pc.magenta(` · ${label}`);
     lines.push(line);

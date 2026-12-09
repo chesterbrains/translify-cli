@@ -5,9 +5,10 @@ import { safeCount, safeText } from '../safe-text.js';
 import type { Config } from '../config.js';
 import type { ExitCode } from '../errors.js';
 import type { Api } from '../http.js';
-import type { Match } from '../patterns.js';
+import type { Match, PathContext } from '../patterns.js';
 import { pathContext } from '../context.js';
 import { CliError, EXIT } from '../errors.js';
+import { BUSY, withFileLock, type LockOptions } from '../file-lock.js';
 import { findFiles } from '../patterns.js';
 import { renderPush, summarizePush } from '../render.js';
 
@@ -42,6 +43,8 @@ export interface LocaleCounts {
   unchanged: number;
   skippedFilled: number;
   unknownKeys: string[];
+  /** Cells kept because they changed in Translify at or after `since`, while this push ran. Absent on an older server. */
+  keptNewer?: number;
   /** Status the cells written for this locale landed in. Absent on an older server. */
   status?: TranslationStatus;
 }
@@ -69,6 +72,8 @@ export interface PushResponse {
 interface Whoami {
   /** Null when the project has no default locale: then every locale's updates count. */
   project: { defaultLocale: string | null };
+  /** The server's clock, ISO 8601; absent on a server that does not know `since`. */
+  now?: unknown;
 }
 
 export interface PushDeps {
@@ -81,6 +86,10 @@ export interface PushDeps {
   out: (line: string) => void;
   /** stderr: hints, refusals, and the preview when stdout carries JSON. */
   err: (line: string) => void;
+  /** Lock timings for reading files; the defaults outside tests. */
+  lock?: LockOptions;
+  /** Test seam: the lock itself. */
+  withLock?: typeof withFileLock;
 }
 
 export interface Upload {
@@ -94,7 +103,10 @@ export const PUSH_PATH: string = '/cli/v1/push';
 const MAX_FILES: number = 500;
 
 /** One form field per file (`file0`, `file1`, …): the server matches by field, never by filename. */
-export const buildForm = (uploads: Upload[], opts: PushOptions, dryRun: boolean, prune: boolean, pruneDigest?: string): FormData => {
+export const buildForm = (uploads: Upload[], opts: PushOptions, dryRun: boolean, prune: boolean,
+  pruneDigest?: string,
+  since?: string,
+): FormData => {
   const form: FormData = new FormData();
   form.set(
     'manifest',
@@ -120,6 +132,8 @@ export const buildForm = (uploads: Upload[], opts: PushOptions, dryRun: boolean,
   form.set('overwriteTargets', String(opts.overwriteTargets === true));
   form.set('prune', String(prune));
   if (pruneDigest !== undefined) form.set('pruneDigest', pruneDigest);
+  // Only a server that answered `now` knows the field; an older one refuses unknown body fields.
+  if (since !== undefined) form.set('since', since);
   // No default on the wire: the server resolves an absent status from the project's review setting.
   if (opts.status !== undefined) form.set('status', WIRE_STATUS[opts.status]);
   for (const { field, match, bytes } of uploads) form.append(field, new File([bytes], match.path));
@@ -127,15 +141,46 @@ export const buildForm = (uploads: Upload[], opts: PushOptions, dryRun: boolean,
   return form;
 };
 
+export interface ReadLock {
+  withLock?: typeof withFileLock;
+  lock?: LockOptions;
+}
+
+/**
+ * A file's bytes, read under its lock: a `set` holds it while it writes, so this waits for a write in progress
+ * instead of reading half of it. `BUSY`, or a lock that cannot be set up at all, reads the file plainly.
+ */
+export const readLocked = async (absolute: string, deps: ReadLock = {}): Promise<Uint8Array<ArrayBuffer>> => {
+  let locked: Uint8Array<ArrayBuffer> | typeof BUSY;
+  try {
+    locked = await (deps.withLock ?? withFileLock)(absolute, async () => new Uint8Array(await readFile(absolute)), deps.lock);
+  } catch {
+    locked = BUSY;
+  }
+
+  return locked === BUSY ? new Uint8Array(await readFile(absolute)) : locked;
+};
+
 /** The matched files' bytes, each under the form field the manifest names. */
-export const readUploads = async (matches: Match[], cwd: string): Promise<Upload[]> =>
+export const readUploads = async (matches: Match[], cwd: string, lock: ReadLock = {}): Promise<Upload[]> =>
   Promise.all(
     matches.map(async (match, index) => ({
       match,
       field: `file${index}`,
-      bytes: new Uint8Array(await readFile(join(cwd, match.path))),
+      bytes: await readLocked(join(cwd, match.path), lock),
     })),
   );
+
+/** The server's clock from whoami, when it answers one: the moment a push's `since` is taken, before any file is read. */
+export const serverNow = async (api: Api): Promise<string | undefined> => {
+  try {
+    const me: Whoami = await api.get<Whoami>('/cli/v1/whoami');
+
+    return typeof me.now === 'string' ? me.now : undefined;
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * What a confirmed push would destroy, from its dry run. `updated` also counts
@@ -166,7 +211,10 @@ const describeDamage = async (preview: PushResponse, opts: PushOptions, api: Api
 };
 
 export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCode> {
-  const matches: Match[] = (await findFiles(deps.config, deps.cwd, await pathContext(deps.config, deps.api))).filter(
+  const context: PathContext = await pathContext(deps.config, deps.api);
+  // Before any file is read: an edit made in Translify from here on is newer than what these files hold.
+  const since: string | undefined = context.now ?? (await serverNow(deps.api));
+  const matches: Match[] = (await findFiles(deps.config, deps.cwd, context)).filter(
     (match) => opts.namespace === undefined || match.namespace === opts.namespace,
   );
   if (matches.length === 0) {
@@ -180,7 +228,7 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
     throw new CliError(EXIT.failed, `Too many files (${matches.length} > ${MAX_FILES}): split the push with --namespace.`);
   }
 
-  const uploads: Upload[] = await readUploads(matches, deps.cwd);
+  const uploads: Upload[] = await readUploads(matches, deps.cwd, deps);
   const show = (res: PushResponse, preview?: PushResponse): void => {
     if (opts.json !== true) for (const warning of res.warnings ?? []) deps.out(`warning: ${safeText(warning)}`);
     deps.out(
@@ -193,12 +241,12 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
   const destructive: boolean = opts.prune === true || opts.overwriteTargets === true;
   if (opts.dryRun === true || !destructive) {
     // Plain push or an explicit dry run: one request, nothing to confirm.
-    show(await deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, opts, opts.dryRun === true, opts.prune === true)));
+    show(await deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, opts, opts.dryRun === true, opts.prune === true, undefined, since)));
 
     return EXIT.ok;
   }
 
-  const preview: PushResponse = await deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, opts, true, opts.prune === true));
+  const preview: PushResponse = await deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, opts, true, opts.prune === true, undefined, since));
   if (opts.prune === true && typeof preview.pruneDigest !== 'string') {
     deps.err(
       'This server cannot confirm a prune (its dry run returned no pruneDigest), so --prune would archive without a bound. ' +
@@ -233,7 +281,7 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
   const prune: boolean = opts.prune === true && preview.orphans.length > 0;
   const res: PushResponse = await deps.api.post<PushResponse>(
     PUSH_PATH,
-    buildForm(uploads, opts, false, prune, prune ? preview.pruneDigest : undefined),
+    buildForm(uploads, opts, false, prune, prune ? preview.pruneDigest : undefined, since),
   );
   show(res, preview);
 

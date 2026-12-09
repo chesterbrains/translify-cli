@@ -20,6 +20,17 @@ const base: PushResponse = {
 };
 
 describe('renderPush', () => {
+  it('a locale with keptNewer shows how many were kept', () => {
+    const out: string = plain({ ...base, locales: { en: { ...base.locales.en!, keptNewer: 2 } } });
+
+    expect(out).toContain(', 2 kept (changed in Translify while this push ran)');
+  });
+
+  it('keptNewer 0 or absent adds nothing', () => {
+    expect(plain({ ...base, locales: { en: { ...base.locales.en!, keptNewer: 0 } } })).not.toContain('while this push ran');
+    expect(plain(base)).not.toContain('while this push ran');
+  });
+
   it('heads a dry run and a real push differently', () => {
     expect(plain({ ...base, dryRun: true })).toMatch(/^Dry run/);
     expect(plain(base)).toMatch(/^Pushed/);

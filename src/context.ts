@@ -6,6 +6,7 @@ interface WhoamiContext {
   project?: { defaultLocale: string | null };
   /** Enabled locale codes; absent on an older server. */
   locales?: string[];
+  now?: unknown;
 }
 
 /**
@@ -30,5 +31,6 @@ export async function pathContext(config: Config, api: Api): Promise<PathContext
   return {
     ...(android ? { defaultLocale: me.project?.defaultLocale ?? undefined } : {}),
     ...(Array.isArray(me.locales) ? { locales: me.locales } : {}),
+    ...(typeof me.now === 'string' ? { now: me.now } : {}),
   };
 }

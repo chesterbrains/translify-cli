@@ -8,6 +8,12 @@ describe('watch lines', () => {
     expect(stamp(new Date(2026, 0, 2, 3, 4, 5))).toBe('03:04:05');
   });
 
+  it('pushLine adds the cells kept because they changed in Translify meanwhile', () => {
+    expect(pushLine('app', answer({ locales: { en: counts({ updated: 1, keptNewer: 2 }) } }), 'en')).toBe(
+      'app: 1 updated, 2 kept (changed in Translify while this push ran)',
+    );
+  });
+
   it('pushLine names the namespace and the non-zero counts of the source locale', () => {
     expect(pushLine('app', answer({ locales: { en: counts({ created: 2, updated: 1, unchanged: 9 }) } }), 'en')).toBe('app: 2 created, 1 updated');
     expect(pushLine('app', answer({ locales: { en: counts({ updated: 3 }) } }), 'en')).toBe('app: 3 updated');

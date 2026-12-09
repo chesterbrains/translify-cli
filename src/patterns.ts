@@ -8,6 +8,8 @@ export interface PathContext {
   defaultLocale?: string;
   /** The project's enabled locale codes, when whoami said so. */
   locales?: string[];
+  /** The server's clock (whoami `now`), when whoami was read and answered one. */
+  now?: string;
 }
 
 export interface Match {

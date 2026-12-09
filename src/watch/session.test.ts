@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { CliError, EXIT } from '../errors.js';
+import { readLocked } from '../commands/push.js';
 import { answer, counts, harness } from './harness.js';
 
 /** Far past the 3 s "young file" window of files written at mtime 0. */
@@ -204,6 +205,40 @@ describe('WatchSession.scan', () => {
 });
 
 describe('WatchSession.tick', () => {
+  it("watch sends the since of the pass's whoami", async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    h.get.mockResolvedValueOnce({ project: { defaultLocale: 'en' }, now: '2026-12-09T10:00:00.000Z' });
+    await h.session.tick(T, true);
+    await h.put('locales/en/cart.json', '{"a":"B"}', T + 1000);
+    h.get.mockResolvedValueOnce({ project: { defaultLocale: 'en' }, now: '2026-12-09T10:05:00.000Z' });
+    await h.session.tick(T + 10_000);
+    await h.session.tick(T + 13_000);
+
+    expect(h.flag(0, 'since')).toBe('2026-12-09T10:00:00.000Z');
+    expect(h.flag(1, 'since')).toBe('2026-12-09T10:05:00.000Z');
+  });
+
+  it('watch sends no since when whoami lacks now', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    await h.session.tick(T, true);
+
+    expect(h.flag(0, 'since')).toBeNull();
+  });
+
+  it('the default read of a watch holds the file lock', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    const paths: string[] = [];
+    const withLock = (async (path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      paths.push(path);
+
+      return fn(async () => true);
+    }) as never;
+    const bytes = await readLocked(`${h.cwd}/locales/en/cart.json`, { withLock });
+
+    expect(paths).toEqual([`${h.cwd}/locales/en/cart.json`]);
+    expect(Buffer.from(bytes).toString()).toBe('{"a":"A"}');
+  });
+
   const refusal = (status: number | undefined, code: string, message: string = code): CliError =>
     new CliError(status === 402 ? EXIT.quota : status === 401 ? EXIT.auth : EXIT.failed, message, { code }, status);
   /** Started and settled: the first tick has pushed everything. */

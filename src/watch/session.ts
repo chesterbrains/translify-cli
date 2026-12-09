@@ -57,6 +57,7 @@ interface Attempt {
 
 interface Whoami {
   project?: { defaultLocale: string | null };
+  now?: unknown;
 }
 
 /** `continue`, or the exit code the watch ends with. */
@@ -241,6 +242,8 @@ export class WatchSession {
       return EXIT.failed;
     }
 
+    // This pass's own clock reading, taken before any file is read; never one from an earlier pass.
+    const since: string | undefined = typeof me.now === 'string' ? me.now : undefined;
     const pushed: PushResponse[] = [];
     const extras: string[] = [];
     let result: TickResult = 'continue';
@@ -257,7 +260,7 @@ export class WatchSession {
 
       let res: PushResponse;
       try {
-        res = await this.deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, { status: this.opts.status }, false, false));
+        res = await this.deps.api.post<PushResponse>(PUSH_PATH, buildForm(uploads, { status: this.opts.status }, false, false, undefined, since));
       } catch (error) {
         const outcome: TickResult | 'next' = this.failed({ namespace, hashes }, error, attempt);
         // Refused, or to be retried: either way the next namespace still goes. Only a stop ends the pass.

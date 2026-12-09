@@ -19,6 +19,8 @@ export const pushLine = (namespace: string, res: PushResponse, sourceLocale: str
   const parts: string[] = [];
   if (counts !== undefined && counts.created !== 0) parts.push(`${safeCount(counts.created)} created`);
   if (counts !== undefined && counts.updated !== 0) parts.push(`${safeCount(counts.updated)} updated`);
+  const kept: number = counts?.keptNewer ?? 0;
+  if (kept > 0) parts.push(`${safeCount(kept)} kept (changed in Translify while this push ran)`);
   // The one write the cell counts do not show: without it a description-only save would read as unchanged.
   if (keysUpdatedOf(res) > 0) parts.push(keysUpdatedText(keysUpdatedOf(res)));
 

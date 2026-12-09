@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError } from '../errors.js';
-import { runPush, type PushResponse } from './push.js';
+import { BUSY } from '../file-lock.js';
+import { readLocked, runPush, type PushResponse } from './push.js';
 
 
 const counts = (over: Partial<PushResponse['locales'][string]> = {}): PushResponse['locales'][string] => ({
@@ -66,6 +67,64 @@ const formOf = (post: ReturnType<typeof vi.fn>, call: number): FormData => post.
 const text = (lines: string[]): string => stripVTControlCharacters(lines.join('\n'));
 
 describe('runPush', () => {
+  const NOW = '2026-12-09T10:00:00.000Z';
+
+  it('sends since from whoami now on the push', async () => {
+    const { deps, post, get } = await setup();
+    get.mockResolvedValue({ project: { defaultLocale: 'en' }, now: NOW });
+    await runPush({}, deps);
+
+    expect(formOf(post, 0).get('since')).toBe(NOW);
+  });
+
+  it('the dry run and the confirmed push carry the same since', async () => {
+    const { deps, post, get } = await setup(vi.fn().mockResolvedValue(response({ orphans: [{ namespace: 'cart', key: 'old' }] })));
+    get.mockResolvedValue({ project: { defaultLocale: 'en' }, now: NOW });
+    await runPush({ prune: true, yes: true }, deps);
+
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(formOf(post, 0).get('since')).toBe(NOW);
+    expect(formOf(post, 1).get('since')).toBe(NOW);
+  });
+
+  it('sends no since when whoami lacks now', async () => {
+    const { deps, post } = await setup();
+    await runPush({}, deps);
+
+    expect(formOf(post, 0).has('since')).toBe(false);
+  });
+
+  it('reads files under their lock', async () => {
+    const { deps, cwd } = await setup();
+    const paths: string[] = [];
+    const withLock = (async (path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      paths.push(path);
+
+      return fn(async () => true);
+    }) as never;
+    await runPush({}, { ...deps, withLock });
+
+    expect(paths).toEqual([join(cwd, 'locales/en/cart.json')]);
+  });
+
+  it('a busy lock falls back to a plain read', async () => {
+    const { deps, post } = await setup();
+    await runPush({}, { ...deps, withLock: (async () => BUSY) as never });
+
+    expect(await (formOf(post, 0).get('file0') as File).text()).toBe('{"a":"A"}');
+  });
+
+  it('a lock that cannot be set up falls back to a plain read', async () => {
+    const { cwd } = await setup();
+    const bytes = await readLocked(join(cwd, 'locales/en/cart.json'), {
+      withLock: (async () => {
+        throw new Error('ENOSPC');
+      }) as never,
+    });
+
+    expect(Buffer.from(bytes).toString()).toBe('{"a":"A"}');
+  });
+
   it('refuses more than 500 files before any request', async () => {
     const { deps, post, cwd } = await setup();
     await Promise.all(
@@ -119,7 +178,8 @@ describe('runPush', () => {
     expect(post).toHaveBeenCalledTimes(1);
     expect(formOf(post, 0).get('dryRun')).toBe('false');
     expect(confirm).not.toHaveBeenCalled();
-    expect(get).not.toHaveBeenCalled();
+    // Only the clock reading for since: no damage check.
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it('--dry-run sends one dry run and stops, even with --prune', async () => {
