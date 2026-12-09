@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError, EXIT } from '../errors.js';
-import { lockPathFor, withFileLock } from '../file-lock.js';
+import { lockPathFor, withFileLock, withFileLocks } from '../file-lock.js';
 import { runSet, targetFile, type SetDeps, type SetOptions, type SetResponse } from './set.js';
 
 type Rule = { pattern: string; format: string; jsonStyle?: 'nested' | 'flat'; namespace?: string };
@@ -209,8 +209,8 @@ describe('runSet', () => {
     const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLock };
     expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
     expect(put).toHaveBeenCalledOnce();
-    // The pre-flight's re-read, then the patch after the write.
-    expect(calls).toBe(2);
+    // The pre-flight's re-read only: the patch runs under the lock held across the request, not a lock of its own.
+    expect(calls).toBe(1);
     expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ a: '1', promo: { title: 'Hi' } });
     expect(out.at(-1)).toBe('Updated locales/en/common.json.');
   });
@@ -248,15 +248,17 @@ describe('runSet', () => {
     expect(put).not.toHaveBeenCalled();
   });
 
-  it('a valid file takes no lock before the request', async () => {
+  it('a valid file takes no lock in the pre-flight, only the one held across the request', async () => {
     await write('locales/en/common.json', '{}\n');
     let calls = 0;
+    let requestLocks = 0;
     const withLock = (async (_path: string, fn: LockFn) => (calls++, fn(async () => true))) as never;
+    const withLocks = (async (_paths: string[], fn: LockFn) => (requestLocks++, fn(async () => true))) as never;
     const put = vi.fn().mockResolvedValue(res());
-    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLock };
+    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLock, withLocks };
     expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
-    // The patch after the write only.
-    expect(calls).toBe(1);
+    expect(calls).toBe(0);
+    expect(requestLocks).toBe(1);
   });
 
   it('a broken-looking file whose lock is held past the wait: busy refusal, nothing sent, --json reason busy', async () => {
@@ -412,13 +414,166 @@ describe('runSet', () => {
     });
   });
 
+  describe('the file lock is held across the request (TRLIFY-314)', () => {
+    const exists = (path: string): Promise<boolean> =>
+      access(path).then(
+        () => true,
+        () => false,
+      );
+    /** The real `withFileLocks`, recording the paths asked for and when the callback runs. */
+    const recorder = (events: string[], asked: string[][], before?: () => Promise<void>): typeof withFileLocks =>
+      (async (paths: string[], fn: (held: () => Promise<boolean>) => Promise<unknown>, options?: never) => {
+        asked.push(paths);
+
+        return withFileLocks(
+          paths,
+          async (held) => {
+            await before?.();
+            events.push('entered');
+            try {
+              return await fn(held);
+            } finally {
+              events.push('exited');
+            }
+          },
+          options,
+        );
+      }) as typeof withFileLocks;
+
+    it('the request is sent while the target file is locked', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const events: string[] = [];
+      const asked: string[][] = [];
+      const put = vi.fn().mockImplementation(async () => (events.push('put'), res()));
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLocks: recorder(events, asked) };
+      expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+      expect(asked).toEqual([[join(dir, 'locales/en/common.json')]]);
+      expect(events).toEqual(['entered', 'put', 'exited']);
+      expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ promo: { title: 'Hi' } });
+    });
+
+    it('the local patch under the held lock takes no second lock', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const lock = await lockPathFor(join(dir, 'locales/en/common.json'));
+      const out: string[] = [];
+      let lockedDuringPut = false;
+      const put = vi.fn().mockImplementation(async () => ((lockedDuringPut = await exists(lock)), res()));
+      // A second lock on the same file would wait the 200 ms out and turn busy: the entry would not be written.
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, lock: { waitMs: 200, staleMs: 60_000 } };
+      expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+      expect(lockedDuringPut).toBe(true);
+      expect(out.at(-1)).toBe('Updated locales/en/common.json.');
+      expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ promo: { title: 'Hi' } });
+      expect(await exists(lock)).toBe(false);
+    });
+
+    it('without --namespace and several files, every JSON file of the locale is locked across the request', async () => {
+      await write('locales/en/a.json', '{}\n');
+      await write('locales/en/b.json', '{}\n');
+      const locks: string[] = await Promise.all(['a', 'b'].map((ns) => lockPathFor(join(dir, `locales/en/${ns}.json`))));
+      const events: string[] = [];
+      const asked: string[][] = [];
+      let lockedDuringPut: boolean[] = [];
+      const put = vi.fn().mockImplementation(async () => {
+        events.push('put');
+        lockedDuringPut = await Promise.all(locks.map(exists));
+
+        return res({ namespace: 'b' });
+      });
+      const out: string[] = [];
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLocks: recorder(events, asked) };
+      expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+      expect(asked).toHaveLength(1);
+      expect([...asked[0]!].sort()).toEqual([join(dir, 'locales/en/a.json'), join(dir, 'locales/en/b.json')]);
+      expect(events).toEqual(['entered', 'put', 'exited']);
+      expect(lockedDuringPut).toEqual([true, true]);
+      expect(out.at(-1)).toBe('Updated locales/en/b.json.');
+      expect(await read('locales/en/a.json')).toBe('{}\n');
+      expect(JSON.parse(await read('locales/en/b.json'))).toEqual({ promo: { title: 'Hi' } });
+      expect(await Promise.all(locks.map(exists))).toEqual([false, false]);
+    });
+
+    it('one busy candidate: the request goes unlocked and the file is reported busy', async () => {
+      await write('locales/en/a.json', '{}\n');
+      await write('locales/en/b.json', '{}\n');
+      const lock = await lockPathFor(join(dir, 'locales/en/a.json'));
+      await writeFile(lock, 'other\n');
+      try {
+        const out: string[] = [];
+        const put = vi.fn().mockResolvedValue(res({ namespace: 'a' }));
+        const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, lock: { waitMs: 50, staleMs: 60_000 } };
+        expect(await runSet('promo.title', 'en', 'Hi', { json: true }, deps)).toBe(EXIT.ok);
+        expect(put).toHaveBeenCalledOnce();
+        expect(JSON.parse(out[0]!).file).toEqual({ path: 'locales/en/a.json', action: 'skipped', reason: 'busy' });
+        expect(await read('locales/en/a.json')).toBe('{}\n');
+        // The other candidate's lock was released when the first could not be had.
+        expect(await exists(await lockPathFor(join(dir, 'locales/en/b.json')))).toBe(false);
+      } finally {
+        await rm(lock, { force: true });
+      }
+    });
+
+    it('a file that became invalid before the lock is refused under the lock, nothing sent', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const put = vi.fn();
+      const out: string[] = [];
+      const events: string[] = [];
+      const withLocks = recorder(events, [], () => write('locales/en/common.json', '{ "a": '));
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLocks };
+      const error = await runSet('promo.title', 'en', 'Hi', { json: true }, deps).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(CliError);
+      expect((error as CliError).exitCode).toBe(EXIT.failed);
+      expect((error as CliError).message).toBe(
+        'locales/en/common.json is not valid JSON. Nothing was sent to Translify and nothing was written. Fix the file or run `translify pull`, or pass --no-write to update Translify only. If "promo.title" belongs to another namespace, name it with --namespace.',
+      );
+      expect(out).toEqual([JSON.stringify({ response: null, file: { path: 'locales/en/common.json', action: 'skipped', reason: 'invalid' } })]);
+      expect(events).toEqual(['entered', 'exited']);
+      expect(put).not.toHaveBeenCalled();
+      expect(await read('locales/en/common.json')).toBe('{ "a": ');
+    });
+
+    it('a lock that cannot be set up for the request: the request goes ahead unlocked and the file is patched', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const put = vi.fn().mockResolvedValue(res());
+      const withLocks = (async () => {
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      }) as never;
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLocks };
+      expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+      expect(put).toHaveBeenCalledOnce();
+      expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ promo: { title: 'Hi' } });
+    });
+
+    it('a request that fails under the lock propagates as before and releases the lock', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const lock = await lockPathFor(join(dir, 'locales/en/common.json'));
+      const put = vi.fn().mockRejectedValue(new CliError(EXIT.failed, 'x', { statusCode: 422, code: 'SOURCE_REQUIRED', defaultLocale: 'en' }));
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined };
+      await expect(runSet('promo.title', 'en', 'Hi', {}, deps)).rejects.toMatchObject({ message: "Key 'promo.title' does not exist. Set its source text (en) first." });
+      expect(put).toHaveBeenCalledOnce();
+      expect(await exists(lock)).toBe(false);
+    });
+
+    it('--no-write takes no lock', async () => {
+      await write('locales/en/common.json', '{}\n');
+      let locksTaken = 0;
+      const withLocks = (async (_paths: never, fn: (held: () => Promise<boolean>) => Promise<unknown>) => (locksTaken++, fn(async () => true))) as never;
+      const withLock = (async (_path: never, fn: (held: () => Promise<boolean>) => Promise<unknown>) => (locksTaken++, fn(async () => true))) as never;
+      const put = vi.fn().mockResolvedValue(res());
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLocks, withLock };
+      expect(await runSet('promo.title', 'en', 'Hi', { write: false }, deps)).toBe(EXIT.ok);
+      expect(put).toHaveBeenCalledOnce();
+      expect(locksTaken).toBe(0);
+    });
+  });
+
   it('a set that lost its lock while patching (it was stalled) writes nothing and reports busy', async () => {
     await write('locales/en/common.json', '{}\n');
     const out: string[] = [];
     const put = vi.fn().mockResolvedValue(res());
-    // The lock ran the patch, but a waiter took the lock over meanwhile: held() answers false.
-    const withLock = (async (_path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => fn(async () => false)) as never;
-    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLock };
+    // The locks held across the request ran the patch, but a waiter took one over meanwhile: held() answers false.
+    const withLocks = (async (_paths: string[], fn: (held: () => Promise<boolean>) => Promise<unknown>) => fn(async () => false)) as never;
+    const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLocks };
     expect(await runSet('promo.title', 'en', 'Hi', { json: true }, deps)).toBe(EXIT.ok);
     expect(JSON.parse(out[0]!).file).toEqual({ path: 'locales/en/common.json', action: 'skipped', reason: 'busy' });
     expect(await read('locales/en/common.json')).toBe('{}\n');
