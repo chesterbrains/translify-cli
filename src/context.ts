@@ -1,13 +1,6 @@
 import type { Config } from './config.js';
 import type { Api } from './http.js';
-import type { PathContext } from './patterns.js';
-
-interface WhoamiContext {
-  project?: { defaultLocale: string | null };
-  /** Enabled locale codes; absent on an older server. */
-  locales?: string[];
-  now?: unknown;
-}
+import type { PathContext, WhoamiAnswer } from './patterns.js';
 
 /**
  * One `whoami`, only when a rule needs it: Android's `values/` is the default locale, which only the server knows,
@@ -18,9 +11,9 @@ export async function pathContext(config: Config, api: Api): Promise<PathContext
   const rails: boolean = Object.keys(config.locales).length > 0 && config.files.some((rule) => rule.format === 'yaml');
   if (!android && !rails) return {};
 
-  let me: WhoamiContext;
+  let me: WhoamiAnswer;
   try {
-    me = await api.get<WhoamiContext>('/cli/v1/whoami');
+    me = await api.get<WhoamiAnswer>('/cli/v1/whoami');
   } catch (error) {
     // Only the alias filter is optional; Android cannot work without the default locale.
     if (android) throw error;
@@ -31,6 +24,6 @@ export async function pathContext(config: Config, api: Api): Promise<PathContext
   return {
     ...(android ? { defaultLocale: me.project?.defaultLocale ?? undefined } : {}),
     ...(Array.isArray(me.locales) ? { locales: me.locales } : {}),
-    ...(typeof me.now === 'string' ? { now: me.now } : {}),
+    whoami: me,
   };
 }

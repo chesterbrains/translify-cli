@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { CliError, EXIT } from '../errors.js';
+import { BUSY } from '../file-lock.js';
 import { answer, counts, harness } from './harness.js';
 import { WatchSession } from './session.js';
 
@@ -242,6 +243,26 @@ describe('WatchSession.tick', () => {
     expect(paths.length).toBeGreaterThanOrEqual(1);
     expect(new Set(paths)).toEqual(new Set([`${h.cwd}/locales/en/cart.json`]));
     expect(h.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('a source file whose lock another process holds is skipped this pass, not read without it, and pushed once it is free', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    let busy = true;
+    const withLock = (async (_path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => (busy ? BUSY : fn(async () => true))) as never;
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
+    await session.scan(T);
+    // Held by another process from the first poll on: named once, never read without its lock.
+    expect(session.files).toEqual([]);
+    expect(h.err).toEqual(['12:04:31 locales/en/cart.json cannot be read (another translify process holds its lock); it is not pushed until it can be.']);
+    expect(await session.tick(T + 500, true)).toBe('continue');
+    expect(h.post).not.toHaveBeenCalled();
+
+    busy = false;
+    expect(await session.tick(T + 1000, true)).toBe('continue');
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.out).toContain('12:04:31 locales/en/cart.json can be read again.');
   });
 
   it('whoami is read before the first source file of the pass', async () => {

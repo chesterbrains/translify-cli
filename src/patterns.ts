@@ -8,8 +8,17 @@ export interface PathContext {
   defaultLocale?: string;
   /** The project's enabled locale codes, when whoami said so. */
   locales?: string[];
-  /** The server's clock (whoami `now`), when whoami was read and answered one. */
-  now?: string;
+  /** The whoami answer when `pathContext` read one, so a command that needs it too (push's `since`) does not ask again. */
+  whoami?: WhoamiAnswer;
+}
+
+/** What `/cli/v1/whoami` answers, as far as path context and push read it; every field checked before use. */
+export interface WhoamiAnswer {
+  project?: { defaultLocale: string | null };
+  /** Enabled locale codes; absent on an older server. */
+  locales?: string[];
+  /** The server's clock, ISO 8601; absent on a server that does not know `since`. */
+  now?: unknown;
 }
 
 export interface Match {

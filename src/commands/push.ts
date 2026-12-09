@@ -5,7 +5,7 @@ import { safeCount, safeText } from '../safe-text.js';
 import type { Config } from '../config.js';
 import type { ExitCode } from '../errors.js';
 import type { Api } from '../http.js';
-import type { Match, PathContext } from '../patterns.js';
+import type { Match, PathContext, WhoamiAnswer } from '../patterns.js';
 import { pathContext } from '../context.js';
 import { CliError, EXIT } from '../errors.js';
 import { BUSY, withFileLock, type LockOptions } from '../file-lock.js';
@@ -67,13 +67,6 @@ export interface PushResponse {
   pruneDigest?: string;
   /** Non-blocking notes from the server (e.g. an XLIFF <file original> that differs from the rule). Absent when none. */
   warnings?: string[];
-}
-
-interface Whoami {
-  /** Null when the project has no default locale: then every locale's updates count. */
-  project: { defaultLocale: string | null };
-  /** The server's clock, ISO 8601; absent on a server that does not know `since`. */
-  now?: unknown;
 }
 
 export interface PushDeps {
@@ -146,40 +139,54 @@ export interface ReadLock {
   lock?: LockOptions;
 }
 
+/** Thrown by `readLocked` when another process held the file's lock for the whole wait. */
+export class LockBusyError extends Error {
+  constructor() {
+    super('another translify process holds its lock');
+  }
+}
+
 /**
- * A file's bytes, read under its lock: a `set` holds it while it writes, so this waits for a write in progress
- * instead of reading half of it. `BUSY`, or a lock that cannot be set up at all, reads the file plainly.
+ * A file's bytes, read under its lock: a `set` holds it from before its request until its local write, so this
+ * waits for that write instead of reading around it (TRLIFY-314). Throws `LockBusyError` when the lock was not had
+ * in time, so the caller decides (push reads plainly and says so, watch skips the file this pass). A lock that cannot
+ * be set up at all (temp folder full or read-only) reads the file plainly, as `set` then writes without one.
  */
 export const readLocked = async (absolute: string, deps: ReadLock = {}): Promise<Uint8Array<ArrayBuffer>> => {
   let locked: Uint8Array<ArrayBuffer> | typeof BUSY;
   try {
     locked = await (deps.withLock ?? withFileLock)(absolute, async () => new Uint8Array(await readFile(absolute)), deps.lock);
   } catch {
-    locked = BUSY;
+    return new Uint8Array(await readFile(absolute));
   }
+  if (locked === BUSY) throw new LockBusyError();
 
-  return locked === BUSY ? new Uint8Array(await readFile(absolute)) : locked;
+  return locked;
 };
 
-/** The matched files' bytes, each under the form field the manifest names. */
-export const readUploads = async (matches: Match[], cwd: string, lock: ReadLock = {}): Promise<Upload[]> =>
-  Promise.all(
-    matches.map(async (match, index) => ({
-      match,
-      field: `file${index}`,
-      bytes: await readLocked(join(cwd, match.path), lock),
-    })),
+/**
+ * The matched files' bytes, each under the form field the manifest names. A file whose lock stayed busy is read
+ * plainly and named in `unlocked`, in match order: a `set` holding it may land in Translify and then be overwritten.
+ */
+export const readUploads = async (matches: Match[], cwd: string, lock: ReadLock = {}): Promise<{ uploads: Upload[]; unlocked: string[] }> => {
+  const busy: boolean[] = matches.map(() => false);
+  const uploads: Upload[] = await Promise.all(
+    matches.map(async (match, index) => {
+      const absolute: string = join(cwd, match.path);
+      let bytes: Uint8Array<ArrayBuffer>;
+      try {
+        bytes = await readLocked(absolute, lock);
+      } catch (error) {
+        if (!(error instanceof LockBusyError)) throw error;
+        busy[index] = true;
+        bytes = new Uint8Array(await readFile(absolute));
+      }
+
+      return { match, field: `file${index}`, bytes };
+    }),
   );
 
-/** The server's clock from whoami, when it answers one: the moment a push's `since` is taken, before any file is read. */
-export const serverNow = async (api: Api): Promise<string | undefined> => {
-  try {
-    const me: Whoami = await api.get<Whoami>('/cli/v1/whoami');
-
-    return typeof me.now === 'string' ? me.now : undefined;
-  } catch {
-    return undefined;
-  }
+  return { uploads, unlocked: matches.filter((_, index) => busy[index]).map((match) => match.path) };
 };
 
 /**
@@ -187,7 +194,7 @@ export const serverNow = async (api: Api): Promise<string | undefined> => {
  * source-locale edits, which happen without the flag, so overwrites are the
  * target locales' `updated` only; the source locale comes from whoami.
  */
-const describeDamage = async (preview: PushResponse, opts: PushOptions, api: Api): Promise<string[]> => {
+const describeDamage = (preview: PushResponse, opts: PushOptions, me: WhoamiAnswer): string[] => {
   const damage: string[] = [];
   // Every orphan is archived, live ones included: they keep serving until the next publish.
   const archivable: number = preview.orphans.length;
@@ -195,9 +202,10 @@ const describeDamage = async (preview: PushResponse, opts: PushOptions, api: Api
     damage.push(`move ${archivable} key(s) and their translations to the trash (restorable for 30 days in Translify)`);
   }
   if (opts.overwriteTargets === true) {
-    const { project }: Whoami = await api.get<Whoami>('/cli/v1/whoami');
+    // Null when the project has no default locale: then every locale's updates count.
+    const defaultLocale: string | null = me.project?.defaultLocale ?? null;
     const overwritten: Array<[string, number]> = Object.entries(preview.locales)
-      .filter(([locale, counts]) => locale !== project.defaultLocale && counts.updated > 0)
+      .filter(([locale, counts]) => locale !== defaultLocale && counts.updated > 0)
       .map(([locale, counts]) => [locale, counts.updated]);
     const total: number = overwritten.reduce((sum, [, count]) => sum + count, 0);
     if (total > 0) {
@@ -212,8 +220,11 @@ const describeDamage = async (preview: PushResponse, opts: PushOptions, api: Api
 
 export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCode> {
   const context: PathContext = await pathContext(deps.config, deps.api);
-  // Before any file is read: an edit made in Translify from here on is newer than what these files hold.
-  const since: string | undefined = context.now ?? (await serverNow(deps.api));
+  // Before any file is read: an edit made in Translify from here on is newer than what these files hold. A failed
+  // whoami fails the push (a silent push without since would drop that protection); one with no `now` is an older
+  // server, which knows no since. The answer `pathContext` already read is reused, so an older server is asked once.
+  const me: WhoamiAnswer = context.whoami ?? (await deps.api.get<WhoamiAnswer>('/cli/v1/whoami'));
+  const since: string | undefined = typeof me.now === 'string' ? me.now : undefined;
   const matches: Match[] = (await findFiles(deps.config, deps.cwd, context)).filter(
     (match) => opts.namespace === undefined || match.namespace === opts.namespace,
   );
@@ -228,7 +239,10 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
     throw new CliError(EXIT.failed, `Too many files (${matches.length} > ${MAX_FILES}): split the push with --namespace.`);
   }
 
-  const uploads: Upload[] = await readUploads(matches, deps.cwd, deps);
+  const { uploads, unlocked } = await readUploads(matches, deps.cwd, deps);
+  for (const path of unlocked) {
+    deps.err(`warning: ${safeText(path)} was read without its lock (another translify process held it); a set running at the same time may be overwritten.`);
+  }
   const show = (res: PushResponse, preview?: PushResponse): void => {
     if (opts.json !== true) for (const warning of res.warnings ?? []) deps.out(`warning: ${safeText(warning)}`);
     deps.out(
@@ -255,7 +269,7 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
 
     return EXIT.failed;
   }
-  const damage: string[] = await describeDamage(preview, opts, deps.api);
+  const damage: string[] = describeDamage(preview, opts, me);
 
   // Nothing would be archived or overwritten: no question to ask (F19).
   if (damage.length > 0) {
