@@ -12,6 +12,8 @@ import { WatchSession } from './session.js';
 /** Test-only: a project folder whose files exist on disk (for the glob) and whose stat / bytes the test controls. */
 export interface Harness {
   session: WatchSession;
+  /** The deps the session was built with; a test may build another session from them, minus `read`. */
+  deps: SessionDeps;
   cwd: string;
   out: string[];
   err: string[];
@@ -106,6 +108,7 @@ export const harness = async (
 
   return {
     session,
+    deps,
     cwd,
     out,
     err,

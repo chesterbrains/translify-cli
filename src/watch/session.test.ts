@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { CliError, EXIT } from '../errors.js';
-import { readLocked } from '../commands/push.js';
 import { answer, counts, harness } from './harness.js';
+import { WatchSession } from './session.js';
 
 /** Far past the 3 s "young file" window of files written at mtime 0. */
 const T: number = 100_000;
@@ -225,7 +225,7 @@ describe('WatchSession.tick', () => {
     expect(h.flag(0, 'since')).toBeNull();
   });
 
-  it('the default read of a watch holds the file lock', async () => {
+  it('a session without an injected read reads under the file lock', async () => {
     const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
     const paths: string[] = [];
     const withLock = (async (path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
@@ -233,10 +233,35 @@ describe('WatchSession.tick', () => {
 
       return fn(async () => true);
     }) as never;
-    const bytes = await readLocked(`${h.cwd}/locales/en/cart.json`, { withLock });
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
 
-    expect(paths).toEqual([`${h.cwd}/locales/en/cart.json`]);
-    expect(Buffer.from(bytes).toString()).toBe('{"a":"A"}');
+    expect(await session.tick(T, true)).toBe('continue');
+    // The poll's hash read and the push's read both go through the lock.
+    expect(paths.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(paths)).toEqual(new Set([`${h.cwd}/locales/en/cart.json`]));
+    expect(h.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('whoami is read before the first source file of the pass', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    await h.session.scan(T);
+    const order: string[] = [];
+    h.get.mockImplementation(async () => {
+      order.push('whoami');
+
+      return { project: { defaultLocale: 'en' }, now: '2026-12-09T10:00:00.000Z' };
+    });
+    h.read.mockImplementation(async () => {
+      order.push('read');
+
+      return new Uint8Array(Buffer.from('{"a":"A"}'));
+    });
+    await h.session.tick(T + 1, true);
+
+    expect(order[0]).toBe('whoami');
+    expect(order).toContain('read');
   });
 
   const refusal = (status: number | undefined, code: string, message: string = code): CliError =>

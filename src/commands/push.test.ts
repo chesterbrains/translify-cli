@@ -79,12 +79,34 @@ describe('runPush', () => {
 
   it('the dry run and the confirmed push carry the same since', async () => {
     const { deps, post, get } = await setup(vi.fn().mockResolvedValue(response({ orphans: [{ namespace: 'cart', key: 'old' }] })));
-    get.mockResolvedValue({ project: { defaultLocale: 'en' }, now: NOW });
+    const whoami = (now: string) => ({ project: { defaultLocale: 'en' }, now });
+    // Later reads of whoami (the damage check, a stray re-read) answer a later clock: only the first may be sent.
+    get
+      .mockResolvedValueOnce(whoami(NOW))
+      .mockResolvedValue(whoami('2026-12-09T10:09:00.000Z'));
     await runPush({ prune: true, yes: true }, deps);
 
     expect(post).toHaveBeenCalledTimes(2);
     expect(formOf(post, 0).get('since')).toBe(NOW);
     expect(formOf(post, 1).get('since')).toBe(NOW);
+  });
+
+  it('whoami is read before the first file', async () => {
+    const { deps, get } = await setup();
+    const order: string[] = [];
+    get.mockImplementation(async () => {
+      order.push('whoami');
+
+      return { project: { defaultLocale: 'en' }, now: NOW };
+    });
+    const withLock = (async (_path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      order.push('read');
+
+      return fn(async () => true);
+    }) as never;
+    await runPush({}, { ...deps, withLock });
+
+    expect(order).toEqual(['whoami', 'read']);
   });
 
   it('sends no since when whoami lacks now', async () => {

@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 
 import type { PushResponse, PushStatusFlag, Upload } from '../commands/push.js';
 import type { Config } from '../config.js';
+import type { LockOptions, withFileLock } from '../file-lock.js';
 import type { ExitCode } from '../errors.js';
 import type { Api } from '../http.js';
 import type { Match, PathContext } from '../patterns.js';
-import { buildForm, PUSH_PATH } from '../commands/push.js';
+import { buildForm, PUSH_PATH, readLocked } from '../commands/push.js';
 import { CliError, EXIT } from '../errors.js';
 import { findFiles } from '../patterns.js';
 import { safeText } from '../safe-text.js';
@@ -34,8 +36,11 @@ export interface SessionDeps {
   clock: () => Date;
   /** Undefined when the file is missing. Paths are relative to `cwd`, as `findFiles` returns them. */
   stat: (path: string) => Promise<FileStat | undefined>;
-  /** Rejects when the file is missing or unreadable. */
-  read: (path: string) => Promise<Uint8Array<ArrayBuffer>>;
+  /** Rejects when the file is missing or unreadable. Absent: the file is read under its lock (`readLocked`). */
+  read?: (path: string) => Promise<Uint8Array<ArrayBuffer>>;
+  /** Lock timings and the lock itself for the default read; test seams. */
+  lock?: LockOptions;
+  withLock?: typeof withFileLock;
   /** True once a stop signal arrived: no new request is started. */
   stopping: () => boolean;
   /** `findFiles`, replaceable in tests. */
@@ -103,6 +108,12 @@ export class WatchSession {
     private readonly source: { defaultLocale: string; context: PathContext },
   ) {}
 
+  private read(path: string): Promise<Uint8Array<ArrayBuffer>> {
+    return (
+      this.deps.read?.(path) ?? readLocked(join(this.deps.cwd, path), { withLock: this.deps.withLock, lock: this.deps.lock })
+    );
+  }
+
   private line(text: string): string {
     return `${stamp(this.deps.clock())} ${text}`;
   }
@@ -150,7 +161,7 @@ export class WatchSession {
       if (settled) hash = before!.hash;
       else {
         try {
-          hash = hashOf(await this.deps.read(match.path));
+          hash = hashOf(await this.read(match.path));
         } catch (error) {
           this.cannotRead(match.path, error);
           // Keep what was known; a later poll that can read it sees the change.
@@ -296,7 +307,7 @@ export class WatchSession {
     const uploads: Upload[] = [];
     for (const [index, match] of matches.entries()) {
       try {
-        uploads.push({ match, field: `file${index}`, bytes: await this.deps.read(match.path) });
+        uploads.push({ match, field: `file${index}`, bytes: await this.read(match.path) });
       } catch (error) {
         // Gone or unreadable since the poll (an editor mid-save). Not pushed now, and forgotten as seen, so the
         // next poll that can read it marks the namespace again even when the bytes are the ones seen before.

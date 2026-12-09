@@ -11,7 +11,7 @@ import { LINT_SEVERITIES, parseMaxWarnings, runLint, type LintOptions } from './
 import { runLogin } from './commands/login.js';
 import { runPublish } from './commands/publish.js';
 import { runPull, type PullOptions } from './commands/pull.js';
-import { PUSH_STATUSES, readLocked, runPush, type PushOptions } from './commands/push.js';
+import { PUSH_STATUSES, runPush, type PushOptions } from './commands/push.js';
 import { runSet, type SetOptions } from './commands/set.js';
 import { runWatch } from './commands/watch.js';
 import { loadConfig, type Config } from './config.js';
@@ -136,7 +136,6 @@ program
             return undefined;
           }
         },
-        read: async (path: string) => readLocked(join(base.cwd, path)),
         sleep: (ms: number) => {
           let wake: () => void = () => undefined;
           const done: Promise<void> = new Promise((resolve) => {
