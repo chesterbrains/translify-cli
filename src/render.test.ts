@@ -249,7 +249,13 @@ describe('summarizePush', () => {
       pruned: 0,
       keysRestored: 2,
       staleReset: 0,
+      keptNewer: 0,
     });
+  });
+
+  it('totals keptNewer across locales, 0 when the server omits it', () => {
+    const locales = { en: { ...base.locales.en!, keptNewer: 2 }, it: { ...base.locales.en!, keptNewer: 3 } };
+    expect(summarizePush({ ...base, locales }).keptNewer).toBe(5);
   });
 
   it('defaults keysRestored to 0 when the server omits it', () => {

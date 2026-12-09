@@ -57,4 +57,11 @@ describe('watch lines', () => {
       'pushed 2 namespace(s): 1 created, 0 updated, 103 unchanged, 4 key(s) updated (description or metadata)',
     );
   });
+
+  it('startSummary shows the cells kept because they changed in Translify, like pushLine', () => {
+    const one = answer({ locales: { en: counts({ updated: 1, keptNewer: 2 }) } });
+    const two = answer({ locales: { en: counts({ keptNewer: 1 }) } });
+
+    expect(startSummary([one, two], 'en')).toMatch(/^pushed 2 namespace\(s\): 0 created, 1 updated, \d+ unchanged, 3 kept \(changed in Translify while this push ran\)$/);
+  });
 });
