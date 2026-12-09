@@ -40,29 +40,91 @@ export interface PullDeps {
   lock?: LockOptions;
 }
 
+/** A file to write: the text phase 1 read, and for a JSON rule the rule's request narrowed to this one file. */
+interface PlanItem {
+  path: string;
+  absolute: string;
+  content: string;
+  existing: string | undefined;
+  reask?: { query: Record<string, string>; locale: string; namespace: string };
+}
+
 /**
  * Write one file under its lock, the lock `set` holds while it reads, patches and writes the same file: a `set` beside
  * this pull then waits for the write instead of reading a file truncated in place (a second hard link, TRLIFY-312) or
- * writing back the text this pull just replaced. `BUSY` when the lock could not be had in time, was taken over as
- * abandoned before the write, or could not be checked. A lock that cannot be set up at all (temp folder full or read-only) does not stop the
- * pull: the file is written unlocked, as before. An error from the write itself is thrown.
+ * writing back the text this pull just replaced. With `expected`, the file is read under the lock first and left alone
+ * when it no longer holds that text: `{ seen }` carries what it holds (TRLIFY-313). `BUSY` when the lock could not be had
+ * in time, was taken over as abandoned before the write, or could not be checked. A lock that cannot be set up at all
+ * (temp folder full or read-only) does not stop the pull: the file is written unlocked and unchecked, as before. An error
+ * from the write itself is thrown.
  */
-async function lockedWrite(absolute: string, content: string, deps: Pick<PullDeps, 'withLock' | 'lock'>): Promise<void | typeof BUSY> {
+async function lockedWrite(
+  absolute: string,
+  content: string,
+  deps: Pick<PullDeps, 'withLock' | 'lock'>,
+  expected?: { text: string | undefined },
+): Promise<'written' | typeof BUSY | { seen: string | undefined }> {
   let entered = false;
   try {
     return await (deps.withLock ?? withFileLock)(
       absolute,
-      async (held): Promise<void | typeof BUSY> => {
+      async (held): Promise<'written' | typeof BUSY | { seen: string | undefined }> => {
         entered = true;
+        if (expected !== undefined) {
+          const seen: string | undefined = await readOrUndefined(absolute);
+          if (seen !== expected.text) return { seen };
+        }
         // A lock that cannot even be checked is not known to be ours: leave the file alone, like a lost one.
         if (!(await held().catch(() => false))) return BUSY;
         await writeFileAtomic(absolute, content, { sync: true });
+
+        return 'written';
       },
       deps.lock,
     );
   } catch (error) {
     if (entered) throw error;
     await writeFileAtomic(absolute, content, { sync: true });
+
+    return 'written';
+  }
+}
+
+/** How one planned file ended: written, already current after a re-ask, or left alone (lock busy, or it kept changing). */
+type WriteOutcome = 'written' | 'current' | 'busy' | 'changing';
+
+/** Re-asks per file before a JSON file that keeps changing is left alone. */
+const MAX_REASKS = 2;
+
+/**
+ * Write one planned file. A JSON file that changed since phase 1 read it (an agent's `set` landing between pull's request
+ * and its write) is asked for again, outside the lock, and the new answer written instead. `set` writes the server before
+ * it patches the file, so an answer asked for after the change was seen holds its value. A hand edit gets the server's
+ * text, as before; an `env:` or approved-only pull gets what it asked for. After MAX_REASKS, or when the re-ask fails or
+ * no longer serves the file, the file is left alone (`changing`). Other formats are written unchecked (`set` patches JSON only).
+ */
+async function writeOne(item: PlanItem, deps: PullDeps): Promise<WriteOutcome> {
+  let expected: string | undefined = item.existing;
+  let content: string = item.content;
+  for (let round = 0; ; round++) {
+    const done = await lockedWrite(item.absolute, content, deps, item.reask === undefined ? undefined : { text: expected });
+    if (done === BUSY) return 'busy';
+    if (done === 'written') return 'written';
+    if (round === MAX_REASKS || item.reask === undefined) return 'changing';
+
+    const { query, locale, namespace } = item.reask;
+    let next: string | undefined;
+    try {
+      const res: PullResponse = await deps.api.get<PullResponse>('/cli/v1/pull', query);
+      next = res.files.find((file) => file.locale === locale && file.namespace === namespace)?.content;
+    } catch {
+      return 'changing';
+    }
+    if (next === undefined) return 'changing';
+    const seen: string | undefined = done.seen;
+    if (seen !== undefined && (seen === next || normalizeEol(seen) === next)) return 'current';
+    expected = seen;
+    content = next;
   }
 }
 
@@ -217,7 +279,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
   const lines: string[] = [];
   let flatHinted = false;
   // Phase 1 plans every write; nothing touches disk until every request and check has passed.
-  const plan: Array<{ path: string; absolute: string; content: string }> = [];
+  const plan: PlanItem[] = [];
   const seen: Map<string, string> = new Map<string, string>();
 
   // Namespaces a fixed-namespace rule owns must not also be written by a `{namespace}` rule.
@@ -356,26 +418,38 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
         if (existing !== undefined && (existing === content || normalizeEol(existing) === content)) continue;
 
         (existing === undefined ? created : changed).push(path);
-        plan.push({ path, absolute, content });
+        const item: PlanItem = { path, absolute, content, existing };
+        if (rule.format === 'json') {
+          item.reask = { query: { ...base, ...variant.extra, locales: file.locale, namespaces: file.namespace }, locale: file.locale, namespace: file.namespace };
+        }
+        plan.push(item);
       }
     }
   }
 
-  const busy: string[] = [];
+  const skipped: Array<{ path: string; reason: 'busy' | 'changing' }> = [];
+  const current: string[] = [];
   if (!opts.check) {
     for (const item of plan) {
       await mkdir(dirname(item.absolute), { recursive: true });
       // Flushed too: about 4 ms a file, and only files that changed are written (and locked).
-      if ((await lockedWrite(item.absolute, item.content, deps)) === BUSY) busy.push(item.path);
+      const outcome: WriteOutcome = await writeOne(item, deps);
+      if (outcome === 'current') current.push(item.path);
+      else if (outcome !== 'written') skipped.push({ path: item.path, reason: outcome });
     }
   }
-  if (busy.length > 0) {
-    const skipped: Set<string> = new Set(busy);
-    changed = changed.filter((path) => !skipped.has(path));
-    created = created.filter((path) => !skipped.has(path));
-    for (const path of busy) {
-      lines.push(`warning: ${safeText(path)} is being written by another translify process; not updated. Run \`translify pull\` again.`);
-    }
+  const busy: string[] = skipped.map((entry) => entry.path);
+  if (busy.length > 0 || current.length > 0) {
+    const gone: Set<string> = new Set([...busy, ...current]);
+    changed = changed.filter((path) => !gone.has(path));
+    created = created.filter((path) => !gone.has(path));
+  }
+  for (const { path, reason } of skipped) {
+    lines.push(
+      reason === 'busy'
+        ? `warning: ${safeText(path)} is being written by another translify process; not updated. Run \`translify pull\` again.`
+        : `warning: ${safeText(path)} kept changing while pull was writing it; not updated. Run \`translify pull\` again.`,
+    );
   }
 
   const drift: string[] = [...changed, ...created];

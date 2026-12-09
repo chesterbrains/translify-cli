@@ -988,3 +988,223 @@ describe('runPull file lock', () => {
     expect(lines.at(-1)).toBe('Nothing updated.');
   });
 });
+
+describe('runPull re-ask', () => {
+  const SERVER = '{\n  "a": "A"\n}\n';
+  const AGENT = '{\n  "a": "A",\n  "b": "B"\n}\n';
+  const CHANGING = 'warning: locales/it/cart.json kept changing while pull was writing it; not updated. Run `translify pull` again.';
+  const isReask = (q: Record<string, string>): boolean => q.format === 'json' && q.locales !== undefined && q.namespaces !== undefined;
+
+  /** `api()` that answers a re-ask (a json query naming both locales and namespaces) with `reask`. */
+  const reaskingApi = (reask: string | (() => never) | 'none') => {
+    const base = api();
+
+    return {
+      get: vi.fn(async (path: string, q: Record<string, string>) => {
+        if (!isReask(q)) return base.get(path, q);
+        if (typeof reask === 'function') reask();
+
+        return { files: reask === 'none' ? [] : [{ locale: 'it', namespace: 'cart', format: 'json', content: reask }], warnings: [] };
+      }),
+    };
+  };
+  const reasks = (client: { get: ReturnType<typeof vi.fn> }): Array<Record<string, string>> =>
+    client.get.mock.calls.map((call) => call[1] as Record<string, string>).filter(isReask);
+
+  /** A lock that lets `edit(path, call)` change the file right before pull takes it (call counted per file), as a set landing in the gap would. */
+  const editingLock = (edit: (path: string, call: number) => Promise<void> | void) => {
+    const calls = new Map<string, number>();
+
+    return (async (path: string, fn: never, options?: never) => {
+      const call = (calls.get(path) ?? 0) + 1;
+      calls.set(path, call);
+      await edit(path, call);
+
+      return withFileLock(path, fn, options);
+    }) as typeof withFileLock;
+  };
+  const onceOn = (target: string, text: string) => editingLock(async (path, call) => {
+    if (path === target && call === 1) {
+      await mkdir(join(target, '..'), { recursive: true });
+      await writeFile(target, text);
+    }
+  });
+
+  it('a JSON file a set patched during the pull is asked for again, and the answer is written', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    await mkdir(join(cwd, 'locales/it'), { recursive: true });
+    await writeFile(cart, '{}\n');
+    const client = reaskingApi(AGENT);
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock: onceOn(cart, '{\n  "b": "B"\n}\n') })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+    expect(client.get).toHaveBeenCalledTimes(3);
+    expect(reasks(client)).toEqual([{ format: 'json', jsonStyle: 'flat', locales: 'it', namespaces: 'cart' }]);
+  });
+
+  it('a JSON file a set created during the pull is asked for again', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const client = reaskingApi(AGENT);
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: (l) => lines.push(l), withLock: onceOn(cart, '{\n  "b": "B"\n}\n') })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+    expect(reasks(client)).toHaveLength(1);
+    expect(lines.join('\n')).toContain('  locales/it/cart.json (new)');
+  });
+
+  it('a hand edit during the pull is overwritten by the re-asked server text', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const client = reaskingApi(SERVER);
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock: onceOn(cart, 'hand\n') })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(SERVER);
+    expect(reasks(client)).toHaveLength(1);
+  });
+
+  it('a JSON file unchanged since it was read is written without asking again', async () => {
+    const client = reaskingApi(AGENT);
+
+    expect(await runPull({}, { cwd: await tmp(), config, api: client as never, out: quiet, withLock: editingLock(() => undefined) })).toBe(EXIT.ok);
+    expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('a re-asked file that already matches the disk is left as is and not reported', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const lines: string[] = [];
+
+    expect(await runPull({ json: true }, { cwd, config, api: reaskingApi(AGENT) as never, out: (l) => lines.push(l), withLock: onceOn(cart, AGENT) })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+    const summary = JSON.parse(lines.at(-1)!).summary;
+    expect(summary.changed).toEqual(['lib/l10n/app_en_US.arb']);
+    expect(summary.created).toEqual(['lib/l10n/app_en_US.arb']);
+    expect(summary.busy).toEqual([]);
+  });
+
+  it('a file that keeps changing is left alone after two re-asks: named, in summary.busy, exit 1; the other file is written', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const keepChanging = () => editingLock(async (path, call) => {
+      if (path !== cart) return;
+      await mkdir(join(cart, '..'), { recursive: true });
+      await writeFile(cart, `${call}\n`);
+    });
+    const client = reaskingApi(AGENT);
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: (l) => lines.push(l), withLock: keepChanging() })).toBe(EXIT.failed);
+    expect(reasks(client)).toHaveLength(2);
+    expect(lines).toContain(CHANGING);
+    expect(await readFile(cart, 'utf8')).toBe('3\n');
+    expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
+
+    const json: string[] = [];
+    expect(await runPull({ json: true }, { cwd: await tmp(), config, api: reaskingApi(AGENT) as never, out: (l) => json.push(l), withLock: editingLock(async (path, call) => {
+      if (!path.endsWith('cart.json')) return;
+      await mkdir(join(path, '..'), { recursive: true });
+      await writeFile(path, `${call}\n`);
+    }) })).toBe(EXIT.failed);
+    expect(JSON.parse(json.at(-1)!).summary.busy).toEqual(['locales/it/cart.json']);
+  });
+
+  it('a re-ask that fails leaves the file alone; the other file is written; exit 1', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const client = reaskingApi(() => {
+      throw new CliError(EXIT.network, 'down');
+    });
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: (l) => lines.push(l), withLock: onceOn(cart, 'edit\n') })).toBe(EXIT.failed);
+    expect(lines).toContain(CHANGING);
+    expect(await readFile(cart, 'utf8')).toBe('edit\n');
+    expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
+  });
+
+  it('a re-ask whose answer lacks the file leaves it alone', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const lines: string[] = [];
+
+    expect(await runPull({}, { cwd, config, api: reaskingApi('none') as never, out: (l) => lines.push(l), withLock: onceOn(cart, 'edit\n') })).toBe(EXIT.failed);
+    expect(lines).toContain(CHANGING);
+    expect(await readFile(cart, 'utf8')).toBe('edit\n');
+  });
+
+  it('the re-ask carries --from and --only-approved', async () => {
+    const env = reaskingApi(SERVER);
+    let cwd = await tmp();
+    await runPull({ from: 'env:production' }, { cwd, config, api: env as never, out: quiet, withLock: onceOn(join(cwd, 'locales/it/cart.json'), 'edit\n') });
+    expect(reasks(env)).toEqual([{ format: 'json', jsonStyle: 'flat', from: 'env:production', locales: 'it', namespaces: 'cart' }]);
+
+    const approved = reaskingApi(SERVER);
+    cwd = await tmp();
+    await runPull({ onlyApproved: true }, { cwd, config, api: approved as never, out: quiet, withLock: onceOn(join(cwd, 'locales/it/cart.json'), 'edit\n') });
+    expect(reasks(approved)).toEqual([{ format: 'json', jsonStyle: 'flat', approvedOnly: 'true', locales: 'it', namespaces: 'cart' }]);
+  });
+
+  it('a non-JSON file changed during the pull is written without asking again', async () => {
+    const cwd = await tmp();
+    const arb = join(cwd, 'lib/l10n/app_en_US.arb');
+    const client = reaskingApi(AGENT);
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock: onceOn(arb, 'hand\n') })).toBe(EXIT.ok);
+    expect(await readFile(arb, 'utf8')).toContain('@@locale');
+    expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('a busy file and a kept-changing file are named apart, both in summary.busy', async () => {
+    const cwd = await tmp();
+    const two: Config = { ...config, files: [config.files[0]!] };
+    const client = {
+      get: vi.fn(async (_p: string, q: Record<string, string>) =>
+        isReask(q)
+          ? { files: [{ locale: 'it', namespace: 'cart', format: 'json', content: AGENT }], warnings: [] }
+          : {
+              files: [
+                { locale: 'it', namespace: 'cart', format: 'json', content: SERVER },
+                { locale: 'it', namespace: 'home', format: 'json', content: SERVER },
+              ],
+              warnings: [],
+            },
+      ),
+    };
+    const home = join(cwd, 'locales/it/home.json');
+    const homeLock = await lockPathFor(home);
+    const held: string[] = [homeLock];
+    await writeFile(homeLock, 'other\n');
+    try {
+      const withLock = editingLock(async (path, call) => {
+        if (!path.endsWith('cart.json')) return;
+        await mkdir(join(path, '..'), { recursive: true });
+        await writeFile(path, `${call}\n`);
+      });
+      const lines: string[] = [];
+      expect(await runPull({}, { cwd, config: two, api: client as never, out: (l) => lines.push(l), withLock, lock: { waitMs: 50, staleMs: 60_000 } })).toBe(EXIT.failed);
+      const warnings = lines.filter((l) => l.startsWith('warning:'));
+      expect(warnings).toEqual([
+        CHANGING,
+        'warning: locales/it/home.json is being written by another translify process; not updated. Run `translify pull` again.',
+      ]);
+
+      const json: string[] = [];
+      await runPull({ json: true }, { cwd: await tmp(), config: two, api: client as never, out: (l) => json.push(l), withLock: editingLock(async (path, call) => {
+        if (path.endsWith('home.json')) {
+          const lock = await lockPathFor(path);
+          held.push(lock);
+          await writeFile(lock, 'other\n');
+          return;
+        }
+        await mkdir(join(path, '..'), { recursive: true });
+        await writeFile(path, `${call}\n`);
+      }), lock: { waitMs: 50, staleMs: 60_000 } });
+      expect(JSON.parse(json.at(-1)!).summary.busy).toEqual(['locales/it/cart.json', 'locales/it/home.json']);
+    } finally {
+      for (const lock of held) await rm(lock, { force: true });
+    }
+  });
+});
