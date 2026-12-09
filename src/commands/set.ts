@@ -5,9 +5,9 @@ import { safeCount, safeText } from '../safe-text.js';
 import type { Config, FileRule } from '../config.js';
 import { pathContext } from '../context.js';
 import { CliError, EXIT, type ExitCode } from '../errors.js';
-import { BUSY, withFileLock, withFileLocks, type LockOptions, type StillHeld } from '../file-lock.js';
+import { BUSY, LOCK_DEFAULTS, lockPathFor, withFileLock, withFileLocks, type LockOptions, type StillHeld } from '../file-lock.js';
 import { insideFolder, writeFileAtomic } from '../file-write.js';
-import { isMissingRoute, type Api } from '../http.js';
+import { isMissingRoute, MAX_RETRIES, RateLimitedError, retryDelayMs, type Api } from '../http.js';
 import { patchJson, type PatchResult } from '../json-patch.js';
 import { configNamespace } from '../namespace.js';
 import { findFiles, pathFor, toTranslifyLocale, type Match, type PathContext } from '../patterns.js';
@@ -58,6 +58,8 @@ export interface SetDeps {
   withLock?: typeof withFileLock;
   /** Test seam: the locks held across the request. */
   withLocks?: typeof withFileLocks;
+  /** Test seam: the wait before a rate-limited request is sent again. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /**
@@ -112,7 +114,7 @@ interface Located {
 }
 
 /** The locale as the files on disk spell it, when the request and the files differ in case only. */
-const diskLocale = (matches: Match[], locale: string): string =>
+const caseOnDisk = (matches: Match[], locale: string): string =>
   matches.find((m) => m.locale.toLowerCase() === locale.toLowerCase())?.locale ?? locale;
 
 const locate = async (deps: SetDeps): Promise<Located> => {
@@ -258,7 +260,7 @@ async function preflight(
     return NOTHING_CHECKED;
   }
   // As `patchLocal` spells it, so both name the same file and the patch finds its lock already held.
-  const locale: string = diskLocale(located.matches, sentLocale);
+  const locale: string = caseOnDisk(located.matches, sentLocale);
   let target: { path: string; rule: FileRule } | undefined;
   if (namespace !== undefined) target = targetFile(located.matches, deps.config, located.context, locale, namespace);
   else {
@@ -293,8 +295,9 @@ async function preflight(
 
 /**
  * Patch the local file after the server accepted the write; every local problem is an outcome, never a throw. A
- * file whose lock `runSet` already holds (`heldLock`) is patched under that lock: the lock is not re-entrant, so
- * taking it again would wait the timeout out and report busy. Any other file is patched under its own lock.
+ * file whose lock `runSet` already holds (`heldLock`, compared by lock file, so any spelling of a held file counts)
+ * is patched under that lock: the lock is not re-entrant, so taking it again would wait the timeout out and report
+ * busy. Any other file is patched under its own lock.
  */
 async function patchLocal(
   res: SetResponse,
@@ -302,7 +305,7 @@ async function patchLocal(
   sent: { locale: string; namespace: string | undefined },
   deps: SetDeps,
   known: Located | undefined,
-  heldLock?: { paths: Set<string>; held: StillHeld },
+  heldLock?: { locks: Set<string>; held: StillHeld },
 ): Promise<{ file: FileOutcome; line: string }> {
   let path: string | null = null;
   try {
@@ -314,7 +317,7 @@ async function patchLocal(
       };
     }
     const { context, matches }: Located = known ?? (await locate(deps));
-    const locale: string = diskLocale(matches, sent.locale);
+    const locale: string = caseOnDisk(matches, sent.locale);
     const target = targetFile(matches, deps.config, context, locale, res.namespace);
     if (target === undefined) {
       return {
@@ -354,7 +357,7 @@ async function patchLocal(
       return { file: { path: file, action: patch.action }, line: `${patch.action === 'created' ? 'Created' : 'Updated'} ${file}.` };
     };
     const done =
-      heldLock !== undefined && heldLock.paths.has(absolute)
+      heldLock !== undefined && heldLock.locks.has(await lockPathFor(absolute))
         ? await patchUnder(heldLock.held)
         : await (deps.withLock ?? withFileLock)(absolute, patchUnder, deps.lock);
     if (done === BUSY) {
@@ -379,9 +382,12 @@ async function patchLocal(
  * the lock across the request is what keeps a `push` that runs meanwhile from undoing this write (TRLIFY-314): `push`
  * takes the server's time before it reads a file, and reads it under its lock, so it either read the file before this
  * lock was taken (the request then lands after its time and the server keeps it) or after it was released (the file
- * already holds the entry). A lock not had in time sends the request unlocked, and the patch then reports the file
- * busy as before; a lock that cannot be set up at all sends it unlocked too. `--no-write` and files that are not
- * patched take no lock.
+ * already holds the entry). A live holder is waited for up to `LOCK_DEFAULTS.waitMs` (a whole request and then
+ * some); a lock still not had then sends the request unlocked, and the patch tries the lock once more without waiting
+ * again and reports the file busy when it is still taken. A lock that cannot be set up at all sends the request
+ * unlocked too. A 429 writes nothing, so it is never waited out while holding the lock: the lock is released, the
+ * wait honours Retry-After, and the next try takes the lock and judges the file again (`MAX_RETRIES` as for any
+ * request). `--no-write` and files that are not patched take no lock.
  */
 export async function runSet(key: string, locale: string, value: string, opts: SetOptions, deps: SetDeps): Promise<ExitCode> {
   let text: string = value;
@@ -407,24 +413,28 @@ export async function runSet(key: string, locale: string, value: string, opts: S
 
   const send = async (): Promise<SetResponse> => {
     try {
-      return await deps.api.put<SetResponse>('/cli/v1/translation', body);
+      return await deps.api.put<SetResponse>('/cli/v1/translation', body, { retryRateLimit: false });
     } catch (error) {
+      // Waited out by the loop below, with the lock released.
+      if (error instanceof RateLimitedError) throw error;
       if (isMissingRoute(error)) throw new CliError(EXIT.failed, KEY_ROUTES_UNSUPPORTED);
       throw explainKeyError(error, key);
     }
   };
   type Done = { res: SetResponse; local: { file: FileOutcome; line: string | undefined } };
-  const unlocked = async (): Promise<Done> => {
+  const unlocked = async (patchDeps: SetDeps): Promise<Done> => {
     const res: SetResponse = await send();
     if (opts.write === false) return { res, local: { file: { path: null, action: 'skipped', reason: 'no-write' }, line: undefined } };
 
-    return { res, local: await patchLocal(res, text, sent, deps, checked.located) };
+    return { res, local: await patchLocal(res, text, sent, patchDeps, checked.located) };
   };
-
-  let done: Done | typeof BUSY | undefined;
-  if (checked.lockPaths.length > 0) {
+  const once = async (): Promise<Done> => {
+    if (checked.lockPaths.length === 0) return unlocked(deps);
     let entered = false;
+    let done: Done | typeof BUSY;
     try {
+      // Before the lock: a failure here is a lock that cannot be set up, and the request goes unlocked.
+      const locks: Set<string> = new Set(await Promise.all(checked.lockPaths.map((path) => lockPathFor(path))));
       done = await (deps.withLocks ?? withFileLocks)(
         checked.lockPaths,
         async (held): Promise<Done> => {
@@ -434,17 +444,34 @@ export async function runSet(key: string, locale: string, value: string, opts: S
           if (target !== undefined) refuseIfBlocked(await judgeOnce(target.absolute, key, text, target.style), target.path, key, namespace, json, deps);
           const res: SetResponse = await send();
 
-          return { res, local: await patchLocal(res, text, sent, deps, checked.located, { paths: new Set(checked.lockPaths), held }) };
+          return { res, local: await patchLocal(res, text, sent, deps, checked.located, { locks, held }) };
         },
         deps.lock,
       );
     } catch (error) {
-      // A refusal or a failed request propagates; a lock that could not be set up sends the request unlocked.
+      // A refusal, a failed or rate-limited request propagates; a lock that could not be set up sends the request unlocked.
       if (entered) throw error;
-      done = undefined;
+
+      return unlocked(deps);
+    }
+    if (done !== BUSY) return done;
+
+    // A live holder kept the lock for the whole wait: the request goes unlocked, and the patch only tries once more.
+    return unlocked({ ...deps, lock: { ...(deps.lock ?? LOCK_DEFAULTS), waitMs: 0 } });
+  };
+
+  const sleep = deps.sleep ?? ((ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms)));
+  let done: Done;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      done = await once();
+      break;
+    } catch (error) {
+      if (!(error instanceof RateLimitedError) || attempt >= MAX_RETRIES) throw error;
+      await sleep(retryDelayMs(error.retryAfter, attempt));
     }
   }
-  const { res, local }: Done = done === undefined || done === BUSY ? await unlocked() : done;
+  const { res, local }: Done = done;
 
   if (json) {
     deps.out(JSON.stringify({ response: res, file: local.file }));

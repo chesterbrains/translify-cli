@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError, EXIT } from '../errors.js';
+import { RateLimitedError } from '../http.js';
 import { lockPathFor, withFileLock, withFileLocks } from '../file-lock.js';
 import { runSet, targetFile, type SetDeps, type SetOptions, type SetResponse } from './set.js';
 
@@ -93,7 +94,8 @@ describe('runSet', () => {
     await write('locales/en/common.json', '{\n  "promo": {\n    "title": "Old"\n  }\n}\n');
     const { code, out, put } = await run('promo.title', 'en', 'Limited offer', {}, res({ namespace: 'common' }));
     expect(code).toBe(EXIT.ok);
-    expect(put).toHaveBeenCalledWith('/cli/v1/translation', { key: 'promo.title', locale: 'en', value: 'Limited offer' });
+    // A 429 comes back at once: `set` waits it out itself, with the lock released.
+    expect(put).toHaveBeenCalledWith('/cli/v1/translation', { key: 'promo.title', locale: 'en', value: 'Limited offer' }, { retryRateLimit: false });
     expect(await read('locales/en/common.json')).toBe('{\n  "promo": {\n    "title": "Limited offer"\n  }\n}\n');
     expect(out).toEqual(['Updated promo.title (en) in namespace common. Status: approved.', 'Updated locales/en/common.json.']);
   });
@@ -530,6 +532,99 @@ describe('runSet', () => {
       expect(events).toEqual(['entered', 'exited']);
       expect(put).not.toHaveBeenCalled();
       expect(await read('locales/en/common.json')).toBe('{ "a": ');
+      expect(await exists(await lockPathFor(join(dir, 'locales/en/common.json')))).toBe(false);
+    });
+
+    it('a locale typed in another case than its folder is checked and locked as that folder\'s file', async () => {
+      await write('locales/pt-BR/common.json', '{"promo":"x"}');
+      const put = vi.fn();
+      const asked: string[][] = [];
+      const withLocks = recorder([], asked);
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, withLocks };
+      const error = await runSet('promo.title', 'pt-br', 'Oi', {}, deps).catch((e: unknown) => e);
+      expect((error as CliError).message).toMatch(/^locales\/pt-BR\/common\.json holds a value at "promo"/);
+      expect(put).not.toHaveBeenCalled();
+
+      await write('locales/pt-BR/common.json', '{}\n');
+      put.mockResolvedValue(res({ locale: 'pt-BR' }));
+      expect(await runSet('promo.title', 'pt-br', 'Oi', {}, deps)).toBe(EXIT.ok);
+      expect(asked).toEqual([[join(dir, 'locales/pt-BR/common.json')]]);
+      expect(JSON.parse(await read('locales/pt-BR/common.json'))).toEqual({ promo: { title: 'Oi' } });
+    });
+
+    const rateLimited = (retryAfter: string | null): RateLimitedError =>
+      new RateLimitedError(new CliError(EXIT.network, 'Rate limited by the server; gave up after retries. Try again shortly.', { code: 'RATE_LIMITED' }, 429), retryAfter);
+
+    it('a 429 is waited out with the lock released, honouring Retry-After; the retry takes the lock again and the write lands', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const lock = await lockPathFor(join(dir, 'locales/en/common.json'));
+      const lockedDuringPut: boolean[] = [];
+      const put = vi.fn().mockImplementation(async () => {
+        lockedDuringPut.push(await exists(lock));
+        if (put.mock.calls.length === 1) throw rateLimited('2');
+
+        return res();
+      });
+      const slept: number[] = [];
+      let takenByAnother: unknown;
+      // Another process takes the lock while this set waits: it must get it at once.
+      const sleep = async (ms: number): Promise<void> => {
+        slept.push(ms);
+        takenByAnother = await withFileLock(join(dir, 'locales/en/common.json'), async () => 'taken', { waitMs: 0, staleMs: 60_000 });
+      };
+      const out: string[] = [];
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, sleep };
+      expect(await runSet('promo.title', 'en', 'Hi', {}, deps)).toBe(EXIT.ok);
+      expect(put).toHaveBeenCalledTimes(2);
+      expect(slept).toEqual([2000]);
+      expect(takenByAnother).toBe('taken');
+      expect(lockedDuringPut).toEqual([true, true]);
+      expect(out.at(-1)).toBe('Updated locales/en/common.json.');
+      expect(JSON.parse(await read('locales/en/common.json'))).toEqual({ promo: { title: 'Hi' } });
+    });
+
+    it('a file broken during the wait after a 429 is refused on the retry, nothing more sent', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const put = vi.fn().mockRejectedValue(rateLimited('0'));
+      const sleep = async (): Promise<void> => write('locales/en/common.json', '{ "a": ');
+      const deps: SetDeps = { cwd: dir, config: config([rule({ namespace: 'common' })]), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, sleep };
+      const error = await runSet('promo.title', 'en', 'Hi', {}, deps).catch((e: unknown) => e);
+      expect((error as CliError).message).toMatch(/^locales\/en\/common\.json is not valid JSON\. Nothing was sent/);
+      expect(put).toHaveBeenCalledOnce();
+    });
+
+    it('still rate limited after every retry: today\'s error, the file untouched, the lock released', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const put = vi.fn().mockRejectedValue(rateLimited(null));
+      const slept: number[] = [];
+      const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: () => undefined, err: () => undefined, readStdin: undefined, sleep: async (ms) => void slept.push(ms) };
+      const error = await runSet('promo.title', 'en', 'Hi', {}, deps).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(CliError);
+      expect((error as CliError).exitCode).toBe(EXIT.network);
+      expect((error as CliError).message).toBe('Rate limited by the server; gave up after retries. Try again shortly.');
+      // The first request and three retries, as the client retries any other request.
+      expect(put).toHaveBeenCalledTimes(4);
+      expect(slept).toEqual([1000, 2000, 4000]);
+      expect(await read('locales/en/common.json')).toBe('{}\n');
+      expect(await exists(await lockPathFor(join(dir, 'locales/en/common.json')))).toBe(false);
+    });
+
+    it('a request lock not had in time: the patch tries once more without a second wait', async () => {
+      await write('locales/en/common.json', '{}\n');
+      const lock = await lockPathFor(join(dir, 'locales/en/common.json'));
+      await writeFile(lock, 'other\n');
+      try {
+        const waits: number[] = [];
+        const withLock = ((path: string, fn: never, options?: { waitMs: number; staleMs: number }) => (waits.push(options?.waitMs ?? -1), withFileLock(path, fn, options))) as typeof withFileLock;
+        const out: string[] = [];
+        const put = vi.fn().mockResolvedValue(res());
+        const deps: SetDeps = { cwd: dir, config: config(), api: { put, get: vi.fn() } as never, out: (l) => out.push(l), err: () => undefined, readStdin: undefined, withLock, lock: { waitMs: 300, staleMs: 60_000 } };
+        expect(await runSet('promo.title', 'en', 'Hi', { json: true }, deps)).toBe(EXIT.ok);
+        expect(waits).toEqual([0]);
+        expect(JSON.parse(out[0]!).file).toEqual({ path: 'locales/en/common.json', action: 'skipped', reason: 'busy' });
+      } finally {
+        await rm(lock, { force: true });
+      }
     });
 
     it('a lock that cannot be set up for the request: the request goes ahead unlocked and the file is patched', async () => {
@@ -664,7 +759,7 @@ describe('runSet', () => {
   it('--json prints response and file; flags map onto the request; an alias locale is mapped both ways', async () => {
     const cfg = config([{ pattern: 'locales/{locale}.json', format: 'json', jsonStyle: 'flat', namespace: 'app' }], { fr_FR: 'fr' });
     const { out, put } = await run('k', 'fr_FR', 'v', { status: 'needs-review', json: true }, res({ namespace: 'app', key: 'k', locale: 'fr', isSource: false }), cfg);
-    expect(put).toHaveBeenCalledWith('/cli/v1/translation', { key: 'k', locale: 'fr', value: 'v', namespace: 'app', status: 'NEEDS_REVIEW' });
+    expect(put).toHaveBeenCalledWith('/cli/v1/translation', { key: 'k', locale: 'fr', value: 'v', namespace: 'app', status: 'NEEDS_REVIEW' }, { retryRateLimit: false });
     expect(JSON.parse(out[0]!).file).toEqual({ path: 'locales/fr_FR.json', action: 'created' });
     expect(out).toHaveLength(1);
   });

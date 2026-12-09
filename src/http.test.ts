@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { CliError, EXIT } from './errors.js';
-import { Api, isMissingRoute, retryDelayMs } from './http.js';
+import { Api, isMissingRoute, RateLimitedError, retryDelayMs } from './http.js';
 
 const reply = (status: number, body: unknown, headers: Record<string, string> = {}): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -45,6 +45,14 @@ describe('Api', () => {
     await expect(promise).resolves.toEqual({ ok: 1 });
     expect(fetchImpl).toHaveBeenCalledTimes(3);
     vi.useRealTimers();
+  });
+
+  it('a put that handles its own 429 gets it at once, with the Retry-After header and the usual message', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(reply(429, { code: 'RATE_LIMITED' }, { 'retry-after': '7' }));
+    const error = await new Api('https://x/api', 'sk_abc', fetchImpl).put('/x', {}, { retryRateLimit: false }).catch((caught: unknown) => caught);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(error).toBeInstanceOf(RateLimitedError);
+    expect(error).toMatchObject({ retryAfter: '7', status: 429, exitCode: EXIT.network, message: 'Rate limited by the server; gave up after retries. Try again shortly.' });
   });
 
   it('gives up after 3 retries with exit 4', async () => {
