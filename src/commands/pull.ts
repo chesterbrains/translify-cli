@@ -1,6 +1,6 @@
 import fg from 'fast-glob';
 import { mkdir, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 import { safeText } from '../safe-text.js';
 import { type Config, type FileRule, isSymfonyDialect } from '../config.js';
@@ -40,13 +40,15 @@ export interface PullDeps {
   lock?: LockOptions;
 }
 
-/** A file to write: the text phase 1 read, and for a JSON rule the rule's request narrowed to this one file. */
+/**
+ * A file to write. For a JSON rule: the text the file held before the rule's request was sent (`before`; undefined when
+ * it did not exist), the rule's request narrowed to this one file, and the response entry, kept in step with what is written.
+ */
 interface PlanItem {
   path: string;
   absolute: string;
   content: string;
-  existing: string | undefined;
-  reask?: { query: Record<string, string>; locale: string; namespace: string };
+  reask?: { query: Record<string, string>; locale: string; namespace: string; before: string | undefined; file: { content: string } };
 }
 
 /**
@@ -90,42 +92,69 @@ async function lockedWrite(
   }
 }
 
-/** How one planned file ended: written, already current after a re-ask, or left alone (lock busy, or it kept changing). */
-type WriteOutcome = 'written' | 'current' | 'busy' | 'changing';
+/**
+ * How one planned file ended: written, already current after a re-ask, or left alone (lock busy, it kept changing, or
+ * it changed and could not be asked for again: `failed` carries why).
+ */
+type WriteOutcome = 'written' | 'current' | 'busy' | 'changing' | { failed: string };
 
 /** Re-asks per file before a JSON file that keeps changing is left alone. */
 const MAX_REASKS = 2;
 
 /**
- * Write one planned file. A JSON file that changed since phase 1 read it (an agent's `set` landing between pull's request
- * and its write) is asked for again, outside the lock, and the new answer written instead. `set` writes the server before
- * it patches the file, so an answer asked for after the change was seen holds its value. A hand edit gets the server's
- * text, as before; an `env:` or approved-only pull gets what it asked for. After MAX_REASKS, or when the re-ask fails or
- * no longer serves the file, the file is left alone (`changing`). Other formats are written unchecked (`set` patches JSON only).
+ * Write one planned file. A JSON file that no longer holds the text it held before its rule's request was sent (an agent's
+ * `set` landing after the server took pull's snapshot) is asked for again, outside the lock, and the new answer written
+ * instead. `set` writes the server before it patches the file, so an answer asked for after the change was seen holds its
+ * value. A hand edit gets the server's text, as before; an `env:` or approved-only pull gets what it asked for. After
+ * MAX_REASKS the file is left alone (`changing`), and so is one whose re-ask fails or no longer serves it (`failed`).
+ * Other formats are written unchecked (`set` patches JSON only).
  */
 async function writeOne(item: PlanItem, deps: PullDeps): Promise<WriteOutcome> {
-  let expected: string | undefined = item.existing;
+  const reask = item.reask;
+  let expected: string | undefined = reask?.before;
   let content: string = item.content;
   for (let round = 0; ; round++) {
-    const done = await lockedWrite(item.absolute, content, deps, item.reask === undefined ? undefined : { text: expected });
+    const done = await lockedWrite(item.absolute, content, deps, reask === undefined ? undefined : { text: expected });
     if (done === BUSY) return 'busy';
-    if (done === 'written') return 'written';
-    if (round === MAX_REASKS || item.reask === undefined) return 'changing';
+    if (done === 'written') {
+      if (reask !== undefined) reask.file.content = content;
 
-    const { query, locale, namespace } = item.reask;
+      return 'written';
+    }
+    if (reask === undefined || round === MAX_REASKS) return 'changing';
+
     let next: string | undefined;
     try {
-      const res: PullResponse = await deps.api.get<PullResponse>('/cli/v1/pull', query);
-      next = res.files.find((file) => file.locale === locale && file.namespace === namespace)?.content;
-    } catch {
-      return 'changing';
+      const res: PullResponse = await deps.api.get<PullResponse>('/cli/v1/pull', reask.query);
+      next = res.files.find((file) => file.locale === reask.locale && file.namespace === reask.namespace)?.content;
+    } catch (error) {
+      return { failed: error instanceof Error ? error.message : String(error) };
     }
-    if (next === undefined) return 'changing';
+    if (next === undefined) return { failed: 'Translify no longer serves it' };
     const seen: string | undefined = done.seen;
-    if (seen !== undefined && (seen === next || normalizeEol(seen) === next)) return 'current';
+    if (seen !== undefined && (seen === next || normalizeEol(seen) === next)) {
+      reask.file.content = next;
+
+      return 'current';
+    }
     expected = seen;
     content = next;
   }
+}
+
+/**
+ * What every file a JSON rule covers holds right now, by absolute path: read before the rule's request is sent, so a
+ * `set` that patches a file after this read has already written the server, and pull's answer or its re-ask holds it.
+ */
+async function beforeRequest(rule: FileRule, cwd: string): Promise<Map<string, string>> {
+  const texts: Map<string, string> = new Map();
+  for (const path of await fg(compile(rule.pattern, false).glob, { cwd, onlyFiles: true, dot: false })) {
+    const absolute: string = resolve(cwd, path);
+    const text: string | undefined = await readOrUndefined(absolute);
+    if (text !== undefined) texts.set(absolute, text);
+  }
+
+  return texts;
 }
 
 const readOrUndefined = async (path: string): Promise<string | undefined> =>
@@ -362,6 +391,9 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     if (namespace !== undefined) base.namespaces = namespace;
     else if (owned !== undefined) base.namespaces = owned.join(',');
 
+    // Before the request: the text a `set` landing after the server's snapshot would change (TRLIFY-313).
+    const before: Map<string, string> | undefined = rule.format === 'json' && !opts.check ? await beforeRequest(rule, deps.cwd) : undefined;
+
     // A split pull reports one merged response per rule: only the files its request was trusted for, each warning once.
     const merged: PullResponse = { files: [], warnings: [] };
     if (variants.length > 1) responses.push(merged);
@@ -418,24 +450,38 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
         if (existing !== undefined && (existing === content || normalizeEol(existing) === content)) continue;
 
         (existing === undefined ? created : changed).push(path);
-        const item: PlanItem = { path, absolute, content, existing };
-        if (rule.format === 'json') {
-          item.reask = { query: { ...base, ...variant.extra, locales: file.locale, namespaces: file.namespace }, locale: file.locale, namespace: file.namespace };
+        const item: PlanItem = { path, absolute, content };
+        if (before !== undefined) {
+          item.reask = {
+            query: { ...base, ...variant.extra, locales: file.locale, namespaces: file.namespace },
+            locale: file.locale,
+            namespace: file.namespace,
+            before: before.get(absolute),
+            file,
+          };
         }
         plan.push(item);
       }
     }
   }
 
-  const skipped: Array<{ path: string; reason: 'busy' | 'changing' }> = [];
+  const skipped: Array<{ path: string; line: string }> = [];
   const current: string[] = [];
+  const again = 'not updated. Run `translify pull` again.';
   if (!opts.check) {
     for (const item of plan) {
       await mkdir(dirname(item.absolute), { recursive: true });
       // Flushed too: about 4 ms a file, and only files that changed are written (and locked).
       const outcome: WriteOutcome = await writeOne(item, deps);
+      const path: string = safeText(item.path);
+      if (outcome === 'written') continue;
       if (outcome === 'current') current.push(item.path);
-      else if (outcome !== 'written') skipped.push({ path: item.path, reason: outcome });
+      else if (outcome === 'busy') skipped.push({ path: item.path, line: `warning: ${path} is being written by another translify process; ${again}` });
+      else if (outcome === 'changing') skipped.push({ path: item.path, line: `warning: ${path} kept changing while pull was writing it; ${again}` });
+      else {
+        const why: string = safeText(outcome.failed);
+        skipped.push({ path: item.path, line: `warning: ${path} changed while pull was writing it and could not be asked for again (${why}); ${again}` });
+      }
     }
   }
   const busy: string[] = skipped.map((entry) => entry.path);
@@ -444,13 +490,7 @@ export async function runPull(opts: PullOptions, deps: PullDeps): Promise<ExitCo
     changed = changed.filter((path) => !gone.has(path));
     created = created.filter((path) => !gone.has(path));
   }
-  for (const { path, reason } of skipped) {
-    lines.push(
-      reason === 'busy'
-        ? `warning: ${safeText(path)} is being written by another translify process; not updated. Run \`translify pull\` again.`
-        : `warning: ${safeText(path)} kept changing while pull was writing it; not updated. Run \`translify pull\` again.`,
-    );
-  }
+  for (const { line } of skipped) lines.push(line);
 
   const drift: string[] = [...changed, ...created];
   if (opts.json) {

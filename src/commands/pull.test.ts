@@ -1120,7 +1120,7 @@ describe('runPull re-ask', () => {
     const lines: string[] = [];
 
     expect(await runPull({}, { cwd, config, api: client as never, out: (l) => lines.push(l), withLock: onceOn(cart, 'edit\n') })).toBe(EXIT.failed);
-    expect(lines).toContain(CHANGING);
+    expect(lines).toContain('warning: locales/it/cart.json changed while pull was writing it and could not be asked for again (down); not updated. Run `translify pull` again.');
     expect(await readFile(cart, 'utf8')).toBe('edit\n');
     expect(await readFile(join(cwd, 'lib/l10n/app_en_US.arb'), 'utf8')).toContain('@@locale');
   });
@@ -1131,7 +1131,9 @@ describe('runPull re-ask', () => {
     const lines: string[] = [];
 
     expect(await runPull({}, { cwd, config, api: reaskingApi('none') as never, out: (l) => lines.push(l), withLock: onceOn(cart, 'edit\n') })).toBe(EXIT.failed);
-    expect(lines).toContain(CHANGING);
+    expect(lines).toContain(
+      'warning: locales/it/cart.json changed while pull was writing it and could not be asked for again (Translify no longer serves it); not updated. Run `translify pull` again.',
+    );
     expect(await readFile(cart, 'utf8')).toBe('edit\n');
   });
 
@@ -1155,6 +1157,86 @@ describe('runPull re-ask', () => {
     expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock: onceOn(arb, 'hand\n') })).toBe(EXIT.ok);
     expect(await readFile(arb, 'utf8')).toContain('@@locale');
     expect(client.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('a set that patches the file after the server answered but before pull reads it is asked for again', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    await mkdir(join(cwd, 'locales/it'), { recursive: true });
+    await writeFile(cart, '{}\n');
+    const one: Config = { ...config, files: [config.files[0]!] };
+    const client = {
+      get: vi.fn(async (_p: string, q: Record<string, string>) => {
+        if (isReask(q)) return { files: [{ locale: 'it', namespace: 'cart', format: 'json', content: AGENT }], warnings: [] };
+        // The snapshot was taken before the set; the set's local patch lands while the answer travels.
+        await writeFile(cart, '{\n  "b": "B"\n}\n');
+
+        return { files: [{ locale: 'it', namespace: 'cart', format: 'json', content: SERVER }], warnings: [] };
+      }),
+    };
+
+    expect(await runPull({}, { cwd, config: one, api: client as never, out: quiet })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+    expect(reasks(client)).toHaveLength(1);
+  });
+
+  it('a re-asked answer equal to a CRLF or BOM file on disk counts as current', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const crlf = `\uFEFF${AGENT.replace(/\n/g, '\r\n')}`;
+    const lines: string[] = [];
+
+    expect(await runPull({ json: true }, { cwd, config, api: reaskingApi(AGENT) as never, out: (l) => lines.push(l), withLock: onceOn(cart, crlf) })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(crlf);
+    expect(JSON.parse(lines.at(-1)!).summary.changed).toEqual(['lib/l10n/app_en_US.arb']);
+  });
+
+  it('a file deleted during the pull is asked for again and written', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    await mkdir(join(cwd, 'locales/it'), { recursive: true });
+    await writeFile(cart, '{}\n');
+    const client = reaskingApi(AGENT);
+    const withLock = editingLock(async (path, call) => {
+      if (path === cart && call === 1) await rm(cart, { force: true });
+    });
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock })).toBe(EXIT.ok);
+    expect(reasks(client)).toHaveLength(1);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+  });
+
+  it('the re-ask answer is picked by locale and namespace', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const base = api();
+    const client = {
+      get: vi.fn(async (path: string, q: Record<string, string>) =>
+        isReask(q)
+          ? {
+              files: [
+                { locale: 'de', namespace: 'cart', format: 'json', content: 'wrong locale\n' },
+                { locale: 'it', namespace: 'home', format: 'json', content: 'wrong namespace\n' },
+                { locale: 'it', namespace: 'cart', format: 'json', content: AGENT },
+              ],
+              warnings: [],
+            }
+          : base.get(path, q),
+      ),
+    };
+
+    expect(await runPull({}, { cwd, config, api: client as never, out: quiet, withLock: onceOn(cart, 'edit\n') })).toBe(EXIT.ok);
+    expect(await readFile(cart, 'utf8')).toBe(AGENT);
+  });
+
+  it('--json responses carry the re-asked text that was written', async () => {
+    const cwd = await tmp();
+    const cart = join(cwd, 'locales/it/cart.json');
+    const lines: string[] = [];
+
+    await runPull({ json: true }, { cwd, config, api: reaskingApi(AGENT) as never, out: (l) => lines.push(l), withLock: onceOn(cart, 'edit\n') });
+    const files = JSON.parse(lines.at(-1)!).responses.flatMap((res: { files: Array<{ namespace: string; content: string }> }) => res.files);
+    expect(files.find((file: { namespace: string }) => file.namespace === 'cart').content).toBe(AGENT);
   });
 
   it('a busy file and a kept-changing file are named apart, both in summary.busy', async () => {
