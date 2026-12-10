@@ -31,7 +31,7 @@
 # the Merge step, or give the token a bypass in the branch rules.
 #
 # `translify.ping` (the "Send test" event) is not listened to: only a publish
-# opens a pull request. Pin the CLI (`npx -y @chesterbrains/translify-cli@0.8`)
+# opens a pull request. Pin the CLI (`npx -y @chesterbrains/translify-cli@0.16`)
 # if a breaking 0.x release must not turn this workflow red on its own.
 name: Translify pull on publish
 
