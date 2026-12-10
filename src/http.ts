@@ -9,10 +9,11 @@ interface ErrorBody {
 }
 
 const NOT_JSON: unique symbol = Symbol('notJson');
-const MAX_RETRIES: number = 3;
+/** How many times a 429 is waited out and the request sent again before giving up. */
+export const MAX_RETRIES: number = 3;
 const MAX_WAIT_MS: number = 60_000;
 /** One request, not the whole command: a stalled server must not hang CI forever. */
-const REQUEST_TIMEOUT_MS: number = 180_000;
+export const REQUEST_TIMEOUT_MS: number = 180_000;
 const UPGRADE: string =
   'npm i -g @chesterbrains/translify-cli@latest, or for the standalone binary: curl -fsSL https://github.com/chesterbrains/translify-cli/releases/latest/download/install.sh | sh';
 const sleep = async (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -165,6 +166,24 @@ const safeJson = (text: string): unknown => {
   }
 };
 
+/**
+ * A 429 the caller handles itself (`retryRateLimit: false`). The server wrote nothing; `retryAfter` is its
+ * Retry-After header, for `retryDelayMs`. The message is the one a 429 gives after the last retry.
+ */
+export class RateLimitedError extends CliError {
+  constructor(
+    base: CliError,
+    readonly retryAfter: string | null,
+  ) {
+    super(base.exitCode, base.message, base.details, base.status);
+  }
+}
+
+export interface SendOptions {
+  /** False: a 429 throws `RateLimitedError` at once instead of being waited out and retried here. Default true. */
+  retryRateLimit?: boolean;
+}
+
 export class Api {
   constructor(
     private readonly apiUrl: string,
@@ -188,15 +207,24 @@ export class Api {
         });
   }
 
-  async put<T>(path: string, body: object): Promise<T> {
-    return this.send<T>(path, {
-      method: 'PUT',
-      body: JSON.stringify(body),
-      headers: { 'content-type': 'application/json' },
-    });
+  async put<T>(path: string, body: object, options: SendOptions = {}): Promise<T> {
+    return this.send<T>(
+      path,
+      {
+        method: 'PUT',
+        body: JSON.stringify(body),
+        headers: { 'content-type': 'application/json' },
+      },
+      options,
+    );
   }
 
-  private async send<T>(path: string, init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> }): Promise<T> {
+  private async send<T>(
+    path: string,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
+    options: SendOptions = {},
+  ): Promise<T> {
+    const retryRateLimit: boolean = options.retryRateLimit !== false;
     const url: string = `${this.apiUrl.replace(/\/$/, '')}${path}`;
     const headers: Record<string, string> = {
       ...init.headers,
@@ -217,7 +245,7 @@ export class Api {
         throw new CliError(EXIT.network, `Could not reach ${this.apiUrl}. Check apiUrl and your connection.`);
       }
 
-      if (response.status === 429 && attempt < MAX_RETRIES) {
+      if (response.status === 429 && retryRateLimit && attempt < MAX_RETRIES) {
         await sleep(retryDelayMs(response.headers.get('retry-after'), attempt));
         continue;
       }
@@ -235,7 +263,9 @@ export class Api {
         return body as T;
       }
 
-      throw explain(response.status, (typeof body === 'object' && body !== null ? body : {}) as ErrorBody);
+      const error: CliError = explain(response.status, (typeof body === 'object' && body !== null ? body : {}) as ErrorBody);
+      if (response.status === 429 && !retryRateLimit) throw new RateLimitedError(error, response.headers.get('retry-after'));
+      throw error;
     }
   }
 }

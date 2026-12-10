@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { checkbox, confirm, input, password } from '@inquirer/prompts';
@@ -136,7 +136,6 @@ program
             return undefined;
           }
         },
-        read: async (path: string) => new Uint8Array(await readFile(join(base.cwd, path))),
         sleep: (ms: number) => {
           let wake: () => void = () => undefined;
           const done: Promise<void> = new Promise((resolve) => {

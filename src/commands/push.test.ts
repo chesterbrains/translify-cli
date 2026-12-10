@@ -6,7 +6,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '../config.js';
 import { CliError } from '../errors.js';
-import { runPush, type PushResponse } from './push.js';
+import { BUSY } from '../file-lock.js';
+import { readLocked, runPush, type PushResponse } from './push.js';
 
 
 const counts = (over: Partial<PushResponse['locales'][string]> = {}): PushResponse['locales'][string] => ({
@@ -66,6 +67,146 @@ const formOf = (post: ReturnType<typeof vi.fn>, call: number): FormData => post.
 const text = (lines: string[]): string => stripVTControlCharacters(lines.join('\n'));
 
 describe('runPush', () => {
+  const NOW = '2026-12-09T10:00:00.000Z';
+
+  it('sends since from whoami now on the push', async () => {
+    const { deps, post, get } = await setup();
+    get.mockResolvedValue({ project: { defaultLocale: 'en' }, now: NOW });
+    await runPush({}, deps);
+
+    expect(formOf(post, 0).get('since')).toBe(NOW);
+  });
+
+  it('the dry run and the confirmed push carry the same since', async () => {
+    const { deps, post, get } = await setup(vi.fn().mockResolvedValue(response({ orphans: [{ namespace: 'cart', key: 'old' }] })));
+    const whoami = (now: string) => ({ project: { defaultLocale: 'en' }, now });
+    // Later reads of whoami (the damage check, a stray re-read) answer a later clock: only the first may be sent.
+    get
+      .mockResolvedValueOnce(whoami(NOW))
+      .mockResolvedValue(whoami('2026-12-09T10:09:00.000Z'));
+    await runPush({ prune: true, yes: true }, deps);
+
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(formOf(post, 0).get('since')).toBe(NOW);
+    expect(formOf(post, 1).get('since')).toBe(NOW);
+  });
+
+  it('whoami is read before the first file', async () => {
+    const { deps, get } = await setup();
+    const order: string[] = [];
+    get.mockImplementation(async () => {
+      order.push('whoami');
+
+      return { project: { defaultLocale: 'en' }, now: NOW };
+    });
+    const withLock = (async (_path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      order.push('read');
+
+      return fn(async () => true);
+    }) as never;
+    await runPush({}, { ...deps, withLock });
+
+    expect(order).toEqual(['whoami', 'read']);
+  });
+
+  it('sends no since when whoami lacks now', async () => {
+    const { deps, post } = await setup();
+    await runPush({}, deps);
+
+    expect(formOf(post, 0).has('since')).toBe(false);
+  });
+
+  it('reads files under their lock', async () => {
+    const { deps, cwd } = await setup();
+    const paths: string[] = [];
+    const withLock = (async (path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      paths.push(path);
+
+      return fn(async () => true);
+    }) as never;
+    await runPush({}, { ...deps, withLock });
+
+    expect(paths).toEqual([join(cwd, 'locales/en/cart.json')]);
+  });
+
+  it('a busy lock falls back to a plain read, and says so on stderr once per file', async () => {
+    const { deps, post, err, out } = await setup();
+    await runPush({}, { ...deps, withLock: (async () => BUSY) as never });
+
+    expect(await (formOf(post, 0).get('file0') as File).text()).toBe('{"a":"A"}');
+    expect(err).toEqual([
+      'warning: locales/en/cart.json was read without its lock (another translify process held it); a set running at the same time may be overwritten.',
+    ]);
+    expect(text(out)).not.toContain('without its lock');
+  });
+
+  it('a file read under its lock says nothing', async () => {
+    const { deps, err } = await setup();
+    await runPush({}, deps);
+
+    expect(err).toEqual([]);
+  });
+
+  it('a whoami that fails fails the push: no file read, nothing sent', async () => {
+    const { deps, post, get } = await setup();
+    get.mockRejectedValue(new CliError(4, 'Translify server error (503). Try again shortly.'));
+    let reads = 0;
+    const withLock = (async () => (reads++, BUSY)) as never;
+
+    await expect(runPush({}, { ...deps, withLock })).rejects.toMatchObject({ message: 'Translify server error (503). Try again shortly.' });
+    expect(reads).toBe(0);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('an Android rule reuses the whoami it needs for its paths: one read, and its now is the since', async () => {
+    const s = await setup();
+    await mkdir(join(s.cwd, 'app/values'), { recursive: true });
+    await writeFile(join(s.cwd, 'app/values/strings.xml'), '<resources/>');
+    s.deps.config.files = [{ pattern: 'app/values-{locale}/strings.xml', format: 'android', namespace: 'app' }];
+    s.get.mockResolvedValue({ project: { defaultLocale: 'en' }, locales: ['en'], now: NOW });
+    await runPush({}, s.deps);
+
+    expect(s.get).toHaveBeenCalledTimes(1);
+    expect(formOf(s.post, 0).get('since')).toBe(NOW);
+  });
+
+  it('an aliased Rails rule reuses its whoami too, also when the server answers no now', async () => {
+    const s = await setup();
+    await mkdir(join(s.cwd, 'config/locales'), { recursive: true });
+    await writeFile(join(s.cwd, 'config/locales/en.yml'), 'en: {}');
+    s.deps.config.files = [{ pattern: 'config/locales/{locale}.yml', format: 'yaml', yamlDialect: 'rails', namespace: 'rails' }];
+    s.deps.config.locales = { en_US: 'en-US' };
+    s.get.mockResolvedValue({ project: { defaultLocale: 'en' }, locales: ['en'] });
+    await runPush({}, s.deps);
+
+    // An older server, asked once: no since, and no second whoami to find that out.
+    expect(s.get).toHaveBeenCalledTimes(1);
+    expect(formOf(s.post, 0).has('since')).toBe(false);
+  });
+
+  it('a lock that cannot be set up falls back to a plain read', async () => {
+    const { cwd } = await setup();
+    const bytes = await readLocked(join(cwd, 'locales/en/cart.json'), {
+      withLock: (async () => {
+        throw new Error('ENOSPC');
+      }) as never,
+    });
+
+    expect(Buffer.from(bytes).toString()).toBe('{"a":"A"}');
+  });
+
+  it('a lock that cannot be set up is named on stderr for each file read without it', async () => {
+    const { deps, err } = await setup();
+    const failing = (async () => {
+      throw new Error('ENOSPC');
+    }) as never;
+
+    expect(await runPush({}, { ...deps, withLock: failing })).toBe(0);
+    expect(err).toContain(
+      'warning: locales/en/cart.json was read without its lock (the lock could not be set up: ENOSPC); a set running at the same time may be overwritten.',
+    );
+  });
+
   it('refuses more than 500 files before any request', async () => {
     const { deps, post, cwd } = await setup();
     await Promise.all(
@@ -119,7 +260,8 @@ describe('runPush', () => {
     expect(post).toHaveBeenCalledTimes(1);
     expect(formOf(post, 0).get('dryRun')).toBe('false');
     expect(confirm).not.toHaveBeenCalled();
-    expect(get).not.toHaveBeenCalled();
+    // Only the clock reading for since: no damage check.
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it('--dry-run sends one dry run and stops, even with --prune', async () => {
@@ -274,6 +416,8 @@ describe('runPush', () => {
     confirm.mockResolvedValue(false);
     const code = await runPush({ overwriteTargets: true }, { ...deps, isTty: true });
 
+    // The whoami read for since also names the source locale: not asked again.
+    expect(get).toHaveBeenCalledTimes(1);
     expect(get).toHaveBeenCalledWith('/cli/v1/whoami');
     expect(formOf(post, 0).get('overwriteTargets')).toBe('true');
     expect(confirm).toHaveBeenCalledWith(expect.stringMatching(/overwrite 3 existing translation/i));

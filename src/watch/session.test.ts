@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import { CliError, EXIT } from '../errors.js';
+import { BUSY } from '../file-lock.js';
 import { answer, counts, harness } from './harness.js';
+import { WatchSession } from './session.js';
 
 /** Far past the 3 s "young file" window of files written at mtime 0. */
 const T: number = 100_000;
@@ -204,6 +206,102 @@ describe('WatchSession.scan', () => {
 });
 
 describe('WatchSession.tick', () => {
+  it("watch sends the since of the pass's whoami", async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    h.get.mockResolvedValueOnce({ project: { defaultLocale: 'en' }, now: '2026-12-09T10:00:00.000Z' });
+    await h.session.tick(T, true);
+    await h.put('locales/en/cart.json', '{"a":"B"}', T + 1000);
+    h.get.mockResolvedValueOnce({ project: { defaultLocale: 'en' }, now: '2026-12-09T10:05:00.000Z' });
+    await h.session.tick(T + 10_000);
+    await h.session.tick(T + 13_000);
+
+    expect(h.flag(0, 'since')).toBe('2026-12-09T10:00:00.000Z');
+    expect(h.flag(1, 'since')).toBe('2026-12-09T10:05:00.000Z');
+  });
+
+  it('watch sends no since when whoami lacks now', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    await h.session.tick(T, true);
+
+    expect(h.flag(0, 'since')).toBeNull();
+  });
+
+  it('a session without an injected read reads under the file lock', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    const paths: string[] = [];
+    const withLock = (async (path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => {
+      paths.push(path);
+
+      return fn(async () => true);
+    }) as never;
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
+
+    expect(await session.tick(T, true)).toBe('continue');
+    // The poll's hash read and the push's read both go through the lock.
+    expect(paths.length).toBeGreaterThanOrEqual(1);
+    expect(new Set(paths)).toEqual(new Set([`${h.cwd}/locales/en/cart.json`]));
+    expect(h.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('a source file whose lock another process holds is skipped this pass, not read without it, and pushed once it is free', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    let busy = true;
+    const withLock = (async (_path: string, fn: (held: () => Promise<boolean>) => Promise<unknown>) => (busy ? BUSY : fn(async () => true))) as never;
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
+    await session.scan(T);
+    // Held by another process from the first poll on: named once, never read without its lock.
+    expect(session.files).toEqual([]);
+    expect(h.err).toEqual(['12:04:31 locales/en/cart.json cannot be read (another translify process holds its lock); it is not pushed until it can be.']);
+    expect(await session.tick(T + 500, true)).toBe('continue');
+    expect(h.post).not.toHaveBeenCalled();
+
+    busy = false;
+    expect(await session.tick(T + 1000, true)).toBe('continue');
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.out).toContain('12:04:31 locales/en/cart.json can be read again.');
+  });
+
+  it('a lock that cannot be set up: files are still read and pushed, and the session says so once', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    const withLock = (async () => {
+      throw new Error('EROFS');
+    }) as never;
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
+
+    expect(await session.tick(T, true)).toBe('continue');
+    expect(await session.tick(T + 1000, true)).toBe('continue');
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.err).toEqual([
+      '12:04:31 warning: source files are read without their lock (the lock could not be set up: EROFS); a set running at the same time may be overwritten.',
+    ]);
+  });
+
+  it('whoami is read before the first source file of the pass', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    await h.session.scan(T);
+    const order: string[] = [];
+    h.get.mockImplementation(async () => {
+      order.push('whoami');
+
+      return { project: { defaultLocale: 'en' }, now: '2026-12-09T10:00:00.000Z' };
+    });
+    h.read.mockImplementation(async () => {
+      order.push('read');
+
+      return new Uint8Array(Buffer.from('{"a":"A"}'));
+    });
+    await h.session.tick(T + 1, true);
+
+    expect(order[0]).toBe('whoami');
+    expect(order).toContain('read');
+  });
+
   const refusal = (status: number | undefined, code: string, message: string = code): CliError =>
     new CliError(status === 402 ? EXIT.quota : status === 401 ? EXIT.auth : EXIT.failed, message, { code }, status);
   /** Started and settled: the first tick has pushed everything. */

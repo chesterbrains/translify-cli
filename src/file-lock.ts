@@ -3,14 +3,28 @@ import { chmod, lstat, mkdir, readFile, realpath, rm, stat, utimes, writeFile } 
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
+import { REQUEST_TIMEOUT_MS } from './http.js';
+
 export interface LockOptions {
-  /** How long to wait for another process before giving up. */
+  /** How long to wait for another live process before giving up. */
   waitMs: number;
   /** A lock older than this was left by a process that died; it is taken over. Shorter than `waitMs`, so a waiter outlasts it. */
   staleMs: number;
+  /** How often a held lock refreshes its date, so a holder that is still working is never taken for dead. Kept at 10 ms or more and at most half of `staleMs`. */
+  heartbeatMs?: number;
 }
 
-export const LOCK_DEFAULTS: LockOptions = { waitMs: 10_000, staleMs: 5_000 };
+/**
+ * A live holder (its heartbeat keeps the lock fresh) is waited for as long as its longest step can take: a `set`
+ * holds its lock across one request, which may run up to `REQUEST_TIMEOUT_MS`, plus a margin for the local write.
+ * Giving up sooner would send that `set` (or read for that `push`) without the lock, the gap the lock exists to
+ * close (TRLIFY-314). A dead holder stops beating and is still taken over after `staleMs`.
+ */
+export const LOCK_DEFAULTS: LockOptions = { waitMs: REQUEST_TIMEOUT_MS + 15_000, staleMs: 5_000, heartbeatMs: 1_000 };
+
+/** The refresh interval actually used: never so short it spins, never so long a live holder looks dead. */
+export const heartbeatOf = (options: LockOptions): number =>
+  Math.max(10, Math.min(options.heartbeatMs ?? LOCK_DEFAULTS.heartbeatMs ?? 1_000, options.staleMs / 2));
 
 /** Returned instead of the callback's value when the lock could not be had in time. */
 export const BUSY: unique symbol = Symbol('busy');
@@ -177,10 +191,11 @@ export async function removeIfStale(lock: string, token: string, staleMs: number
 
 /**
  * Run `fn` while holding the lock of `path`, so two processes never read-modify-write the same file at once.
- * Keep `fn` short (no network): the lock is a plain file created with `wx` that holds a random token, and one
- * older than `staleMs` is treated as abandoned and taken over. A holder that was merely slow (a suspended
- * process, a stalled disk) can therefore lose its lock: `fn` gets `held()` and must ask it right before it
- * writes. The release removes the lock only while it still carries this run's token.
+ * The lock is a plain file created with `wx` that holds a random token, and one older than `staleMs` is treated
+ * as abandoned and taken over. While `fn` runs, a heartbeat refreshes the lock's date every `heartbeatMs`, so a
+ * long `fn` (a network request) keeps it. A holder whose process stalls (suspended, a stalled disk) stops beating
+ * and can therefore lose its lock: `fn` gets `held()` and must ask it right before it writes. The release removes
+ * the lock only while it still carries this run's token.
  */
 export async function withFileLock<T>(
   path: string,
@@ -203,21 +218,22 @@ export async function withFileLock<T>(
   }
 
   let legacyHeld = false;
+  // Beats from the moment the own lock exists, so waiting for the older CLI's lock below never lets it age.
+  const beating: string[] = [lock];
+  const heartbeat: () => Promise<void> = beat(beating, token, heartbeatOf(options), platform);
   try {
     const older: 'held' | 'skipped' | 'busy' = await holdLegacy(legacy, token, deadline, options, platform);
     if (older === 'busy') return BUSY;
     legacyHeld = older === 'held';
-    // The wait above aged this run's own lock; without this a waiter could take it for abandoned.
-    if (legacyHeld) {
-      const now = new Date();
-      await utimes(lock, now, now).catch(() => undefined);
-    }
+    if (legacyHeld) beating.push(legacy);
 
     return await fn(
       async () =>
         (await look(lock, platform))?.token === token && (!legacyHeld || (await look(legacy, platform).catch(() => undefined))?.token === token),
     );
   } finally {
+    // Stopped, and any refresh in flight finished, before the release: none may touch the file once it is let go.
+    await heartbeat();
     // A release that fails must not turn a finished write into an error; the lock then goes stale on its own.
     if (legacyHeld) await removeIfToken(legacy, token, platform).catch(() => undefined);
     await removeIfToken(lock, token, platform).catch(() => undefined);
@@ -243,4 +259,70 @@ async function holdLegacy(lock: string, token: string, deadline: number, options
   } catch {
     return 'skipped';
   }
+}
+
+/**
+ * Refresh the date of each of `locks` every `everyMs` while it still holds `token`; one taken over by a waiter
+ * (another token now) is left alone. `locks` is read on every beat, so a lock pushed onto it later is refreshed too. Errors are swallowed: a missed beat only lets the lock age. The timer does
+ * not keep the process alive. Returns the stop, which also waits for a refresh in flight.
+ */
+function beat(locks: string[], token: string, everyMs: number, platform: string): () => Promise<void> {
+  let current: Promise<void> | undefined;
+  const refresh = async (): Promise<void> => {
+    for (const lock of locks) {
+      try {
+        if ((await look(lock, platform))?.token !== token) continue;
+        const now = new Date();
+        await utimes(lock, now, now);
+      } catch {
+        // Gone, or unreadable for a moment: the next beat tries again.
+      }
+    }
+  };
+  const timer: NodeJS.Timeout = setInterval(() => {
+    // A slow disk must not pile refreshes up.
+    current ??= refresh().finally(() => (current = undefined));
+  }, everyMs);
+  timer.unref?.();
+
+  return async () => {
+    clearInterval(timer);
+    await current;
+  };
+}
+
+/**
+ * Run `fn` while holding the locks of every one of `paths` (a path given twice, under any spelling, counts once).
+ * They are taken one at a time in the byte order of their lock file paths, the same order in every process, so two
+ * runs that want overlapping sets never each hold what the other waits for. `BUSY` when any of them is not had in
+ * time; the ones already taken are then released. `held()` is true only while every lock is still held. The locks
+ * are released in reverse order.
+ */
+export async function withFileLocks<T>(
+  paths: string[],
+  fn: (held: StillHeld) => Promise<T>,
+  options: LockOptions = LOCK_DEFAULTS,
+  platform: string = process.platform,
+): Promise<T | typeof BUSY> {
+  const byLock = new Map<string, string>();
+  for (const path of paths) {
+    const lock: string = await lockPathFor(path);
+    if (!byLock.has(lock)) byLock.set(lock, path);
+  }
+  const ordered: string[] = [...byLock.keys()].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map((lock) => byLock.get(lock) ?? lock);
+
+  const take = async (remaining: string[], helds: StillHeld[]): Promise<T | typeof BUSY> => {
+    const [next, ...rest] = remaining;
+    if (next === undefined) {
+      return fn(async () => {
+        for (const held of helds) if (!(await held())) return false;
+
+        return true;
+      });
+    }
+
+    return withFileLock(next, (held) => take(rest, [...helds, held]), options, platform);
+  };
+
+  return take(ordered, []);
 }

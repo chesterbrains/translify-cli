@@ -22,6 +22,8 @@ export interface PushSummary {
   pruned: number;
   keysRestored: number;
   staleReset: number;
+  /** Cells kept because they changed in Translify while the push ran; 0 on an older server. */
+  keptNewer: number;
 }
 
 /** Totals across locales, for `--json`. */
@@ -37,6 +39,7 @@ export function summarizePush(res: PushResponse): PushSummary {
     pruned: res.pruned,
     keysRestored: res.keysRestored ?? 0,
     staleReset: res.staleReset ?? 0,
+    keptNewer: 0,
   };
   for (const counts of Object.values(res.locales)) {
     summary.created += counts.created;
@@ -44,6 +47,7 @@ export function summarizePush(res: PushResponse): PushSummary {
     summary.unchanged += counts.unchanged;
     summary.skippedFilled += counts.skippedFilled;
     summary.unknownKeys += counts.unknownKeys.length;
+    summary.keptNewer += Number(counts.keptNewer) || 0;
   }
 
   return summary;
@@ -57,6 +61,7 @@ export function renderPush(res: PushResponse, view: { prune?: boolean } = {}): s
       `  ${pc.bold(safeText(locale).padEnd(8))} ${pc.green(`${safeCount(c.created)} created`)}, ${pc.cyan(`${safeCount(c.updated)} updated`)}, ` +
       pc.dim(`${safeCount(c.unchanged)} unchanged`);
     if (c.skippedFilled > 0) line += pc.dim(`, ${safeCount(c.skippedFilled)} kept (already translated; --overwrite-targets replaces them)`);
+    if (c.keptNewer !== undefined && c.keptNewer > 0) line += pc.dim(`, ${safeCount(c.keptNewer)} kept (changed in Translify while this push ran)`);
     const label: string | undefined = c.status === undefined ? undefined : STATUS_LABEL[c.status];
     if (label !== undefined && c.created + c.updated > 0) line += pc.magenta(` · ${label}`);
     lines.push(line);
