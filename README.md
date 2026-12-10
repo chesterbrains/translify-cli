@@ -573,7 +573,7 @@ a domain cannot be both legacy and ICU in one project.
 [JSON schema](schema/translify.schema.json) gives editors completion and validation through `$schema`. Unknown
 fields are refused, and so is any field whose name contains `key`, `secret` or `token`: keys never go in this file. A
 command that finds `translify.json` empty, half written or briefly unreadable (for example while `translify init`
-overwrites it) reads it again up to three times, 100 ms apart, before it fails; a missing file fails at once.
+overwrites it) reads it again up to three times, 100 ms apart, before it fails; a missing file fails at once, and a file that stays unreadable fails as before after those reads.
 
 | Field | Type | Required | Description |
 |---|---|---|---|

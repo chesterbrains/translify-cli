@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 
 import { CliError, EXIT } from './errors.js';
+import { errorCode } from './file-write.js';
 
 // Same shapes the BE validates, so a bad value fails here with a field path instead of as a 4xx.
 const NAMESPACE = /^[a-z0-9-]+$/;
@@ -117,8 +118,6 @@ export interface LoadConfigDeps {
   readText?: (path: string) => Promise<string>;
   wait?: (ms: number) => Promise<void>;
 }
-
-const errorCode = (error: unknown): unknown => (typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined);
 
 /**
  * The parsed JSON of `translify.json`. `translify init` rewrites a hard-linked config in place (truncate, then

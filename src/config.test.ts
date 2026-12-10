@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { loadConfig } from './config.js';
+import { CONFIG_READ_RETRIES, CONFIG_READ_RETRY_MS, loadConfig } from './config.js';
 
 const withConfig = async (content: unknown): Promise<string> => {
   const root = await mkdtemp(join(tmpdir(), 'tfy-'));
@@ -271,8 +271,22 @@ describe('loadConfig while init rewrites it', () => {
   it('an invalid file fails as before after three waits', async () => {
     const r = reader(['{"apiUrl":']);
     await expect(loadConfig('/p', r.deps)).rejects.toThrow('translify.json is not valid JSON.');
-    expect(r.waits).toEqual([100, 100, 100]);
-    expect(r.calls).toHaveLength(4);
+    expect(r.waits).toEqual([CONFIG_READ_RETRY_MS, CONFIG_READ_RETRY_MS, CONFIG_READ_RETRY_MS]);
+    expect(r.calls).toHaveLength(CONFIG_READ_RETRIES + 1);
+  });
+
+  it('a file that stays unreadable fails as missing after three waits', async () => {
+    const r = reader([failure('EACCES')]);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow('No translify.json here. Run `translify init` to create one.');
+    expect(r.waits).toEqual([CONFIG_READ_RETRY_MS, CONFIG_READ_RETRY_MS, CONFIG_READ_RETRY_MS]);
+    expect(r.calls).toHaveLength(CONFIG_READ_RETRIES + 1);
+  });
+
+  it('the last failure names the message', async () => {
+    const r = reader(['{', '{', '{', failure('EBUSY')]);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow('No translify.json here.');
+    const s = reader([failure('EBUSY'), failure('EBUSY'), failure('EBUSY'), '{']);
+    await expect(loadConfig('/p', s.deps)).rejects.toThrow('translify.json is not valid JSON.');
   });
 
   it('a missing file fails at once', async () => {
