@@ -9,7 +9,7 @@
 # `lint` fails the run before anything is built when a translation in Translify
 # has a placeholder error; `pull` writes the files the build reads (they are not
 # committed); `publish` makes the same translations live for apps that load them
-# at runtime. Pin the CLI (`npx -y @chesterbrains/translify-cli@0.6`) if a breaking 0.x release must
+# at runtime. Pin the CLI (`npx -y @chesterbrains/translify-cli@0.16`) if a breaking 0.x release must
 # not turn this workflow red on its own.
 name: Translify release
 

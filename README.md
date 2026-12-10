@@ -901,7 +901,7 @@ one you need to `.github/workflows/` as it is.
   runs when Translify's GitHub webhook announces a publish: `pull --from env:<slug>` for the published environment,
   commit, a pull request with the publish summary, your build, merge. Key scope: `PULL`. Setup in [Webhooks](#webhooks).
 
-All three use `npx -y translify`, so they follow every 0.x release; pin a version (`npx -y @chesterbrains/translify-cli@0.6`) if a breaking
+All three use `npx -y translify`, so they follow every 0.x release; pin a version (`npx -y @chesterbrains/translify-cli@0.16`) if a breaking
 release must not turn the workflow red on its own.
 
 Fail a pull request when local files drift from Translify:

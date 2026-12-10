@@ -10,7 +10,7 @@
 # - On main, the same files are pushed for real.
 #
 # Pull requests from forks have no access to secrets, so they are skipped.
-# Pin the CLI (`npx -y @chesterbrains/translify-cli@0.6`) if a breaking 0.x release must not turn
+# Pin the CLI (`npx -y @chesterbrains/translify-cli@0.16`) if a breaking 0.x release must not turn
 # this workflow red on its own.
 name: Translify push
 
