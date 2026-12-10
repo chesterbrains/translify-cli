@@ -223,3 +223,73 @@ describe('loadConfig format yaml', () => {
     );
   });
 });
+
+describe('loadConfig while init rewrites it', () => {
+  const failure = (code: string): Error => Object.assign(new Error(code), { code });
+  const reader = (answers: Array<string | Error>) => {
+    const calls: string[] = [];
+    const readText = async (path: string): Promise<string> => {
+      calls.push(path);
+      const answer = answers[Math.min(calls.length - 1, answers.length - 1)];
+      if (answer instanceof Error) throw answer;
+      return answer as string;
+    };
+    const waits: number[] = [];
+    const wait = async (ms: number): Promise<void> => {
+      waits.push(ms);
+    };
+    return { calls, waits, deps: { readText, wait } };
+  };
+  const whole: string = JSON.stringify(base);
+
+  it('a torn read is read again and loads', async () => {
+    const r = reader(['', whole]);
+    expect((await loadConfig('/p', r.deps)).apiUrl).toBe('https://x/api');
+    expect(r.waits).toEqual([100]);
+    expect(r.calls).toEqual(['/p/translify.json', '/p/translify.json']);
+  });
+
+  it('a whole config is read once, without waiting', async () => {
+    const r = reader([whole]);
+    await loadConfig('/p', r.deps);
+    expect(r.waits).toEqual([]);
+    expect(r.calls).toHaveLength(1);
+  });
+
+  it('a config with a BOM loads without waiting', async () => {
+    const r = reader([`\ufeff${whole}`]);
+    expect((await loadConfig('/p', r.deps)).apiUrl).toBe('https://x/api');
+    expect(r.waits).toEqual([]);
+  });
+
+  it('a briefly unopenable file is read again', async () => {
+    const r = reader([failure('EPERM'), whole]);
+    expect((await loadConfig('/p', r.deps)).apiUrl).toBe('https://x/api');
+    expect(r.waits).toEqual([100]);
+  });
+
+  it('an invalid file fails as before after three waits', async () => {
+    const r = reader(['{"apiUrl":']);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow('translify.json is not valid JSON.');
+    expect(r.waits).toEqual([100, 100, 100]);
+    expect(r.calls).toHaveLength(4);
+  });
+
+  it('a missing file fails at once', async () => {
+    const r = reader([failure('ENOENT')]);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow('No translify.json here. Run `translify init` to create one.');
+    expect(r.waits).toEqual([]);
+  });
+
+  it('a file gone on a retry fails as missing', async () => {
+    const r = reader(['', failure('ENOENT')]);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow('No translify.json here.');
+    expect(r.waits).toEqual([100]);
+  });
+
+  it('a schema error does not wait', async () => {
+    const r = reader([JSON.stringify({ apiUrl: 'https://x/api' })]);
+    await expect(loadConfig('/p', r.deps)).rejects.toThrow(/^translify\.json: files /);
+    expect(r.waits).toEqual([]);
+  });
+});
