@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 
 import { CliError, EXIT } from './errors.js';
+import { errorCode } from './file-write.js';
 
 // Same shapes the BE validates, so a bad value fails here with a field path instead of as a 4xx.
 const NAMESPACE = /^[a-z0-9-]+$/;
@@ -105,20 +106,51 @@ export type Config = Omit<z.infer<typeof configSchema>, '$schema'>;
 export type FileRule = Config['files'][number];
 export type Format = FileRule['format'];
 
-export async function loadConfig(cwd: string): Promise<Config> {
-  let raw: string;
-  try {
-    raw = await readFile(join(cwd, 'translify.json'), 'utf8');
-  } catch {
-    throw new CliError(EXIT.failed, 'No translify.json here. Run `translify init` to create one.');
-  }
+/** Reads of a torn or briefly locked `translify.json` before giving up (TRLIFY-315). */
+export const CONFIG_READ_RETRIES: number = 3;
+/** Wait between those reads. */
+export const CONFIG_READ_RETRY_MS: number = 100;
 
-  let json: unknown;
-  try {
-    json = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
-  } catch {
-    throw new CliError(EXIT.failed, 'translify.json is not valid JSON.');
+const MISSING_CONFIG: string = 'No translify.json here. Run `translify init` to create one.';
+const INVALID_CONFIG: string = 'translify.json is not valid JSON.';
+
+export interface LoadConfigDeps {
+  readText?: (path: string) => Promise<string>;
+  wait?: (ms: number) => Promise<void>;
+}
+
+/**
+ * The parsed JSON of `translify.json`. `translify init` rewrites a hard-linked config in place (truncate, then
+ * write), and on Windows a file being replaced is briefly unopenable: a command starting then would read it empty,
+ * half written or not at all (TRLIFY-315). A torn read never parses, so a read that fails for any reason but a
+ * missing file, or text that does not parse, is read again, up to `CONFIG_READ_RETRIES` times, `CONFIG_READ_RETRY_MS`
+ * apart, before it fails with the message of its last failure. A missing file fails at once.
+ */
+async function readConfigJson(path: string, deps: LoadConfigDeps): Promise<unknown> {
+  const readText = deps.readText ?? ((file: string) => readFile(file, 'utf8'));
+  const wait = deps.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let message: string = INVALID_CONFIG;
+  for (let attempt = 0; attempt <= CONFIG_READ_RETRIES; attempt++) {
+    if (attempt > 0) await wait(CONFIG_READ_RETRY_MS);
+    let raw: string;
+    try {
+      raw = await readText(path);
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') throw new CliError(EXIT.failed, MISSING_CONFIG);
+      message = MISSING_CONFIG;
+      continue;
+    }
+    try {
+      return JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw);
+    } catch {
+      message = INVALID_CONFIG;
+    }
   }
+  throw new CliError(EXIT.failed, message);
+}
+
+export async function loadConfig(cwd: string, deps: LoadConfigDeps = {}): Promise<Config> {
+  const json: unknown = await readConfigJson(join(cwd, 'translify.json'), deps);
 
   if (typeof json === 'object' && json !== null && Object.keys(json).some((key) => /key|secret|token/i.test(key))) {
     throw new CliError(EXIT.failed, 'Never put a key in translify.json — set TRANSLIFY_SECRET_KEY or run `translify login`.');

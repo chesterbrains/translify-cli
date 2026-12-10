@@ -3,8 +3,10 @@ import { constants } from 'node:fs';
 import { access, chmod, lstat, open, readdir, readlink, realpath, rename, rm, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
-const code = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
-const missing = (error: unknown): boolean => code(error) === 'ENOENT';
+/** The `code` of a Node file-system error, if any. */
+export const errorCode = (error: unknown): string | undefined =>
+  typeof error === 'object' && error !== null ? (error as NodeJS.ErrnoException).code : undefined;
+const missing = (error: unknown): boolean => errorCode(error) === 'ENOENT';
 
 /**
  * The absolute form of `path` when it lies inside `root`, else undefined. Compared by path segment, so a file or
@@ -61,7 +63,7 @@ export async function renameOver(from: string, to: string, platform: string = pr
       return;
     } catch (error) {
       const delay: number | undefined = RENAME_RETRY_DELAYS_MS[attempt];
-      const retry: boolean = platform === 'win32' && RENAME_RETRY_CODES.has(code(error) ?? '');
+      const retry: boolean = platform === 'win32' && RENAME_RETRY_CODES.has(errorCode(error) ?? '');
       if (!retry || delay === undefined) throw error;
       await sleep(delay);
     }
@@ -140,7 +142,7 @@ export async function writeFileAtomic(path: string, content: string | Uint8Array
     await renameOver(temp, target, process.platform, options.move);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined);
-    if (!IN_PLACE_CODES.has(code(error) ?? '')) throw error;
+    if (!IN_PLACE_CODES.has(errorCode(error) ?? '')) throw error;
     await writeFile(target, content);
   }
   if (options.sweep === true) await sweepTemps(target, Date.now());
