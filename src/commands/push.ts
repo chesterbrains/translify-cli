@@ -137,6 +137,8 @@ export const buildForm = (uploads: Upload[], opts: PushOptions, dryRun: boolean,
 export interface ReadLock {
   withLock?: typeof withFileLock;
   lock?: LockOptions;
+  /** Told why, when the lock could not be set up at all and the file is read without it. */
+  onUnavailable?: (reason: string) => void;
 }
 
 /** Thrown by `readLocked` when another process held the file's lock for the whole wait. */
@@ -150,13 +152,25 @@ export class LockBusyError extends Error {
  * A file's bytes, read under its lock: a `set` holds it from before its request until its local write, so this
  * waits for that write instead of reading around it (TRLIFY-314). Throws `LockBusyError` when the lock was not had
  * in time, so the caller decides (push reads plainly and says so, watch skips the file this pass). A lock that cannot
- * be set up at all (temp folder full or read-only) reads the file plainly, as `set` then writes without one.
+ * be set up at all (temp folder full or read-only) reads the file plainly, as `set` then writes without one, and
+ * `onUnavailable` is told why so the caller can say so.
  */
 export const readLocked = async (absolute: string, deps: ReadLock = {}): Promise<Uint8Array<ArrayBuffer>> => {
   let locked: Uint8Array<ArrayBuffer> | typeof BUSY;
+  let entered = false;
   try {
-    locked = await (deps.withLock ?? withFileLock)(absolute, async () => new Uint8Array(await readFile(absolute)), deps.lock);
-  } catch {
+    locked = await (deps.withLock ?? withFileLock)(
+      absolute,
+      async () => {
+        entered = true;
+
+        return new Uint8Array(await readFile(absolute));
+      },
+      deps.lock,
+    );
+  } catch (error) {
+    if (!entered) deps.onUnavailable?.(error instanceof Error ? error.message : String(error));
+
     return new Uint8Array(await readFile(absolute));
   }
   if (locked === BUSY) throw new LockBusyError();
@@ -168,14 +182,24 @@ export const readLocked = async (absolute: string, deps: ReadLock = {}): Promise
  * The matched files' bytes, each under the form field the manifest names. A file whose lock stayed busy is read
  * plainly and named in `unlocked`, in match order: a `set` holding it may land in Translify and then be overwritten.
  */
-export const readUploads = async (matches: Match[], cwd: string, lock: ReadLock = {}): Promise<{ uploads: Upload[]; unlocked: string[] }> => {
+export const readUploads = async (
+  matches: Match[],
+  cwd: string,
+  lock: ReadLock = {},
+): Promise<{ uploads: Upload[]; unlocked: string[]; unavailable: Array<{ path: string; reason: string }> }> => {
   const busy: boolean[] = matches.map(() => false);
+  const reasons: Array<string | undefined> = matches.map(() => undefined);
   const uploads: Upload[] = await Promise.all(
     matches.map(async (match, index) => {
       const absolute: string = join(cwd, match.path);
       let bytes: Uint8Array<ArrayBuffer>;
       try {
-        bytes = await readLocked(absolute, lock);
+        bytes = await readLocked(absolute, {
+          ...lock,
+          onUnavailable: (reason) => {
+            reasons[index] = reason;
+          },
+        });
       } catch (error) {
         if (!(error instanceof LockBusyError)) throw error;
         busy[index] = true;
@@ -186,7 +210,11 @@ export const readUploads = async (matches: Match[], cwd: string, lock: ReadLock 
     }),
   );
 
-  return { uploads, unlocked: matches.filter((_, index) => busy[index]).map((match) => match.path) };
+  return {
+    uploads,
+    unlocked: matches.filter((_, index) => busy[index]).map((match) => match.path),
+    unavailable: matches.flatMap((match, index) => (reasons[index] === undefined ? [] : [{ path: match.path, reason: reasons[index] }])),
+  };
 };
 
 /**
@@ -239,9 +267,14 @@ export async function runPush(opts: PushOptions, deps: PushDeps): Promise<ExitCo
     throw new CliError(EXIT.failed, `Too many files (${matches.length} > ${MAX_FILES}): split the push with --namespace.`);
   }
 
-  const { uploads, unlocked } = await readUploads(matches, deps.cwd, deps);
+  const { uploads, unlocked, unavailable } = await readUploads(matches, deps.cwd, deps);
   for (const path of unlocked) {
     deps.err(`warning: ${safeText(path)} was read without its lock (another translify process held it); a set running at the same time may be overwritten.`);
+  }
+  for (const { path, reason } of unavailable) {
+    deps.err(
+      `warning: ${safeText(path)} was read without its lock (the lock could not be set up: ${safeText(reason)}); a set running at the same time may be overwritten.`,
+    );
   }
   const show = (res: PushResponse, preview?: PushResponse): void => {
     if (opts.json !== true) for (const warning of res.warnings ?? []) deps.out(`warning: ${safeText(warning)}`);

@@ -265,6 +265,23 @@ describe('WatchSession.tick', () => {
     expect(h.out).toContain('12:04:31 locales/en/cart.json can be read again.');
   });
 
+  it('a lock that cannot be set up: files are still read and pushed, and the session says so once', async () => {
+    const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
+    const withLock = (async () => {
+      throw new Error('EROFS');
+    }) as never;
+    const deps = { ...h.deps, withLock };
+    delete deps.read;
+    const session = new WatchSession({ debounceMs: 2000 }, deps, { defaultLocale: 'en', context: {} });
+
+    expect(await session.tick(T, true)).toBe('continue');
+    expect(await session.tick(T + 1000, true)).toBe('continue');
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.err).toEqual([
+      '12:04:31 warning: source files are read without their lock (the lock could not be set up: EROFS); a set running at the same time may be overwritten.',
+    ]);
+  });
+
   it('whoami is read before the first source file of the pass', async () => {
     const h = await harness({ 'locales/en/cart.json': '{"a":"A"}' });
     await h.session.scan(T);

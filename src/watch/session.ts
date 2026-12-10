@@ -108,9 +108,25 @@ export class WatchSession {
     private readonly source: { defaultLocale: string; context: PathContext },
   ) {}
 
+  /** Whether the session already said that the lock could not be set up (said once). */
+  private lockUnavailableSaid = false;
+
   private read(path: string): Promise<Uint8Array<ArrayBuffer>> {
     return (
-      this.deps.read?.(path) ?? readLocked(join(this.deps.cwd, path), { withLock: this.deps.withLock, lock: this.deps.lock })
+      this.deps.read?.(path) ??
+      readLocked(join(this.deps.cwd, path), {
+        withLock: this.deps.withLock,
+        lock: this.deps.lock,
+        onUnavailable: (reason) => {
+          if (this.lockUnavailableSaid) return;
+          this.lockUnavailableSaid = true;
+          this.deps.err(
+            this.line(
+              `warning: source files are read without their lock (the lock could not be set up: ${safeText(reason)}); a set running at the same time may be overwritten.`,
+            ),
+          );
+        },
+      })
     );
   }
 

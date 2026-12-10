@@ -195,6 +195,18 @@ describe('runPush', () => {
     expect(Buffer.from(bytes).toString()).toBe('{"a":"A"}');
   });
 
+  it('a lock that cannot be set up is named on stderr for each file read without it', async () => {
+    const { deps, err } = await setup();
+    const failing = (async () => {
+      throw new Error('ENOSPC');
+    }) as never;
+
+    expect(await runPush({}, { ...deps, withLock: failing })).toBe(0);
+    expect(err).toContain(
+      'warning: locales/en/cart.json was read without its lock (the lock could not be set up: ENOSPC); a set running at the same time may be overwritten.',
+    );
+  });
+
   it('refuses more than 500 files before any request', async () => {
     const { deps, post, cwd } = await setup();
     await Promise.all(
