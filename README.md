@@ -697,7 +697,7 @@ The locale you type is matched to the folders on disk without regard to case, be
 
 With `--json` a refusal also prints `{ "response": null, "file": { "path", "action": "skipped", "reason" } }` on stdout (`reason` is `invalid`, `blocked`, `ambiguous`, `busy` or `io`); the message still goes to stderr. When the namespace was not named and the file is simply the only one for that locale, the message adds a hint to pass `--namespace`, in case the key belongs to a namespace with no file here.
 
-`--no-write` skips the check and updates Translify only. If the files cannot be looked up at all before the request, `set` says on stderr that the local file was not checked and carries on. The check needs to know the file: when neither `--namespace` nor the config names the namespace and several files exist for the locale, it is skipped and the same problem is reported after the write instead (see below).
+`--no-write` skips the check and updates Translify only. A `--no-write` value reaches local files with the next `translify pull`; a `pull` already running when it lands may or may not include it. If the files cannot be looked up at all before the request, `set` says on stderr that the local file was not checked and carries on. The check needs to know the file: when neither `--namespace` nor the config names the namespace and several files exist for the locale, it is skipped and the same problem is reported after the write instead (see below).
 
 After the server accepts the write, `set` updates the file for that locale and namespace, unless you pass `--no-write`:
 
