@@ -215,4 +215,24 @@ describe('README', () => {
     expect(install).toContain('brew upgrade translify');
     expect(install).toContain('brew reinstall translify');
   });
+
+  it('documents the Scoop install and upgrade commands, and what Scoop needs', () => {
+    const install: string = section('Install');
+
+    // The commands as one block, in order: a sentence that merely mentions them does not count.
+    expect(install).toContain(
+      'scoop bucket add chesterbrains https://github.com/chesterbrains/homebrew-tap\nscoop install chesterbrains/translify\n',
+    );
+    // Without the first line Scoop may not look at the bucket again for three hours.
+    expect(install).toContain('scoop update\nscoop update translify\n');
+    expect(install).toContain('scoop install git');
+  });
+
+  it('tells a Scoop user how to leave a withdrawn release: refresh the bucket first, then reinstall', () => {
+    const install: string = section('Install');
+
+    // A machine that just took the withdrawn release still holds its manifest; without the refresh a
+    // reinstall brings the same version back.
+    expect(install).toMatch(/`scoop update`, then `scoop uninstall translify` and `scoop install chesterbrains\/translify`/);
+  });
 });

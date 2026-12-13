@@ -59,7 +59,7 @@ jobs:
             out/install.sh
   homebrew:
     needs: release
-    # A prerelease never reaches brew users. A failure here leaves the release as it is: run the Homebrew
+    # A prerelease never reaches brew or Scoop users. A failure here leaves the release as it is: run the Homebrew
     # workflow by hand with the version to retry.
     if: ${{ !contains(github.ref_name, '-') }}
     uses: ./.github/workflows/homebrew.yml
