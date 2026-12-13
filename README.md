@@ -35,7 +35,7 @@ scoop update
 scoop update translify
 ```
 
-The bucket lives in the same repository as the Homebrew tap and is updated by every release. It installs the standalone binary (`translify-windows-x64.exe`, no Node needed), which also runs on Arm Windows. Scoop needs git to add a bucket and to update (`scoop install git`). If a release is ever withdrawn, Scoop leaves a machine that already has it alone: run `scoop uninstall translify`, then `scoop install chesterbrains/translify` again.
+The bucket lives in the same repository as the Homebrew tap and is updated by every release. It installs the standalone binary (`translify-windows-x64.exe`, no Node needed), which also runs on Arm Windows. Scoop needs git to add a bucket and to update (`scoop install git`). If a release is ever withdrawn, Scoop leaves a machine that already has it alone: run `scoop update`, then `scoop uninstall translify` and `scoop install chesterbrains/translify`. Without the first command Scoop reinstalls the version it already knows.
 
 ### Standalone binary (no Node needed)
 

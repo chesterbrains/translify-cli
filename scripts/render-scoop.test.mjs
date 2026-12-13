@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { renderScoop } from './render-scoop.mjs';
 
@@ -69,5 +75,53 @@ describe('renderScoop', () => {
     expect(Object.keys(manifest.architecture)).toEqual(['64bit']);
     expect(manifest).not.toHaveProperty('checkver');
     expect(manifest).not.toHaveProperty('autoupdate');
+  });
+});
+
+// The release workflow runs the script under `set -e` and redirects stdout into the manifest: a refusal must
+// exit non-zero and say why on stderr, never leave output that could pass for a manifest.
+describe('render-scoop.mjs as a command', () => {
+  const script = fileURLToPath(new URL('./render-scoop.mjs', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  let dir;
+  let sums;
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), 'render-scoop-'));
+    sums = join(dir, 'SHA256SUMS');
+    writeFileSync(sums, SUMS);
+  });
+
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('prints the manifest for a version and a sums file', () => {
+    const result = run('0.15.1', sums);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(EXPECTED);
+  });
+
+  it('exits 1 with the usage on stderr when an argument is missing', () => {
+    const result = run('0.15.1');
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Usage: node scripts/render-scoop.mjs <version> <path to SHA256SUMS>');
+    expect(result.stdout).toBe('');
+  });
+
+  it('exits 1 with the reason on stderr for a version it refuses', () => {
+    const result = run('v0.15.1', sums);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Version must be X.Y.Z');
+    expect(result.stdout).toBe('');
+  });
+
+  it('exits 1 when the sums file cannot be read', () => {
+    const result = run('0.15.1', join(dir, 'missing'));
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('ENOENT');
+    expect(result.stdout).toBe('');
   });
 });
