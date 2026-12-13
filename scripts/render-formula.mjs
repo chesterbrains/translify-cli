@@ -5,17 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-const RELEASES = 'https://github.com/chesterbrains/translify-cli/releases/download';
-
-/** Hash of `translify-<asset>` in a `sha256sum` listing, or a refusal: an empty hash must never reach brew users. */
-const hashOf = (sums, asset) => {
-  for (const line of sums.split('\n')) {
-    const match = /^([0-9a-f]{64})\s+\*?(\S+)$/.exec(line.trim());
-    if (match && match[2] === `translify-${asset}`) return match[1];
-  }
-
-  throw new Error(`SHA256SUMS has no hash for translify-${asset}`);
-};
+import { RELEASES, assertVersion, hashOf } from './release-sums.mjs';
 
 /**
  * @param {string} version released version, `X.Y.Z` (no leading `v`, no prerelease suffix)
@@ -23,7 +13,7 @@ const hashOf = (sums, asset) => {
  * @returns {string} the whole formula file
  */
 export function renderFormula(version, sums) {
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`Version must be X.Y.Z, got: ${JSON.stringify(version)}`);
+  assertVersion(version);
 
   const binary = (asset) => `      url "${RELEASES}/v${version}/translify-${asset}"
       sha256 "${hashOf(sums, asset)}"`;
