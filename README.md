@@ -24,6 +24,19 @@ brew upgrade translify
 
 The formula installs the same standalone binary as the script below and is updated by every release. If you installed with the script before, remove `~/.local/bin/translify` so it does not win on your `PATH`. If a release is ever withdrawn, `brew upgrade` leaves a machine that already has it alone: run `brew update && brew reinstall translify` to move back to the version the tap serves.
 
+### Scoop (Windows)
+
+```powershell
+scoop bucket add chesterbrains https://github.com/chesterbrains/homebrew-tap
+scoop install chesterbrains/translify
+
+# later, to move to the newest release
+scoop update
+scoop update translify
+```
+
+The bucket lives in the same repository as the Homebrew tap and is updated by every release. It installs the standalone binary (`translify-windows-x64.exe`, no Node needed), which also runs on Arm Windows. Scoop needs git to add a bucket and to update (`scoop install git`). If a release is ever withdrawn, Scoop leaves a machine that already has it alone: run `scoop uninstall translify`, then `scoop install chesterbrains/translify` again.
+
 ### Standalone binary (no Node needed)
 
 macOS and Linux (x64 or arm64):
@@ -34,7 +47,7 @@ curl -fsSL https://github.com/chesterbrains/translify-cli/releases/latest/downlo
 
 The script checks the download against the release's `SHA256SUMS` and installs `translify` to `~/.local/bin` (set `TRANSLIFY_INSTALL_DIR` to change it, `TRANSLIFY_VERSION=v0.1.0` to pin a version). It never uses `sudo`.
 
-On Windows, download `translify-windows-x64.exe` from the [releases page](https://github.com/chesterbrains/translify-cli/releases).
+On Windows without Scoop, download `translify-windows-x64.exe` from the [releases page](https://github.com/chesterbrains/translify-cli/releases) and put it on your `PATH`.
 
 ### With Node
 
